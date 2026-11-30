@@ -684,6 +684,62 @@ async function setUserName(name) {
   return await setMeta('userName', String(name || '').trim());
 }
 
+// Конструктор: отдельный, целостный пакет в существующем STORE_META.
+const INSPECTION_CONSTRUCTOR_CACHE_KEY = 'inspection_constructor_v1';
+
+function validateInspectionConstructorBundle(bundle, references) {
+  const obj = x => x && typeof x === 'object' && !Array.isArray(x);
+  const has = (x,k) => Object.prototype.hasOwnProperty.call(x,k);
+  const fail = m => { throw new Error('Конструктор: ' + m); };
+  if (!obj(bundle) || bundle.schemaVersion !== 1 || !Number.isFinite(Date.parse(bundle.loadedAt)) || !obj(bundle.config) || bundle.config.schemaVersion !== 1 || !obj(bundle.remarks)) fail('неподдерживаемый пакет');
+  const {rooms,objects,glazingTypes} = bundle.config;
+  if (![rooms,objects,glazingTypes,bundle.houses].every(x=>Array.isArray(x)&&x.length)) fail('пустые настройки');
+  const validId = s => typeof s === 'string' && /^[a-z][a-z0-9_]*$/.test(s);
+  const roomIds = new Set(), objectIds = new Set(), typeIds = new Set();
+  for (const r of rooms) {
+    if (!obj(r) || !validId(r.id) || !r.title || roomIds.has(r.id)) fail('неверный тип помещения');
+    roomIds.add(r.id);
+  }
+  for (const r of objects) {
+    if (!obj(r) || !validId(r.id) || !roomIds.has(r.roomType) || !r.label || !has(bundle.remarks,r.criterion) || objectIds.has(r.roomType+'.'+r.id)) fail('неверное правило объекта');
+    objectIds.add(r.roomType+'.'+r.id);
+  }
+  for (const r of glazingTypes) {
+    if (!obj(r) || !validId(r.id) || !r.label || !has(bundle.remarks,r.criterion) || typeIds.has(r.id)) fail('неверный тип конструкции');
+    typeIds.add(r.id);
+  }
+  const houseIds = new Set(), apartmentIds = new Set();
+  if (bundle.houses.length !== references.length || bundle.config.houseCount !== references.length) fail('не совпадает количество литеров');
+  for (const h of bundle.houses) {
+    if (!obj(h) || !h.houseId || houseIds.has(h.houseId) || !Array.isArray(h.fields) || !h.fields.length || !h.fields.every(f=>typeof f==='string'&&f) || new Set(h.fields).size!==h.fields.length || !obj(h.apartments)) fail('неверный справочник состава');
+    houseIds.add(h.houseId);
+    const ref = references.find(r=>r.house.id===h.houseId);
+    if (!ref || Object.keys(ref.map).length !== Object.keys(h.apartments).length) fail('не совпадает количество квартир: '+h.houseId);
+    for (const [kv,a] of Object.entries(ref.map)) {
+      const id = a.apartmentId;
+      if (!identityUuid(id) || apartmentIds.has(id.toLowerCase()) || !has(h.apartments,id)) fail('не совпадают ID квартир: '+h.houseId);
+      apartmentIds.add(id.toLowerCase());
+      const p = h.apartments[id];
+      if (!obj(p) || p.kvNumber!==identityNumber(kv) || ['section','floor','numberOnFloor'].some(k=>p[k]!==identityNumber(a[k])) || !obj(p.values) || Object.keys(p.values).length!==h.fields.length || h.fields.some(f=>!has(p.values,f)||!['string','number','boolean'].includes(typeof p.values[f]))) fail('не совпадают координаты или поля состава: '+h.houseId);
+    }
+  }
+  return true;
+}
+
+async function getInspectionConstructorCache() {
+  return await getMeta(INSPECTION_CONSTRUCTOR_CACHE_KEY);
+}
+
+async function updateInspectionConstructorCache(references) {
+  const res = await apiGet('getInspectionConstructorBundle', {}, 60000);
+  if (!res || res.ok !== true) throw new Error('Не получен пакет конструктора');
+  validateInspectionConstructorBundle(res.data,references);
+  // Одна транзакция, старый пакет не удаляем перед обновлением.
+  const saved = await setMeta(INSPECTION_CONSTRUCTOR_CACHE_KEY, {cachedAt:new Date().toISOString(),bundle:res.data});
+  if (!saved) throw new Error('Не удалось сохранить конструктор');
+  return res.data.config.rooms.length;
+}
+
 // ================= ТИХОЕ ОБНОВЛЕНИЕ СПРАВОЧНИКА =================
 let _referenceUpdatePromise = null;
 
@@ -776,6 +832,15 @@ async function silentUpdateReference() {
       throw new Error('Не удалось сохранить версию');
     }
 
+    // Ошибка конструктора не мешает обычному обновлению справочника.
+    try {
+      const roomCount = await updateInspectionConstructorCache(references);
+      counts.constructorUpdate = {ok:true, roomCount};
+    } catch (e) {
+      counts.constructorUpdate = {ok:false, error:String(e.message || e)};
+      console.warn('[constructor]', counts.constructorUpdate.error);
+    }
+
     console.table(counts);
 
     return counts;
@@ -848,7 +913,7 @@ window.db = {
   getQueueStats,
   uuid,
   getUserName, setUserName,
-  silentUpdateReference,
+  silentUpdateReference, getInspectionConstructorCache,
   requestPersistentStorage,
   _openDB: openDB
 };
