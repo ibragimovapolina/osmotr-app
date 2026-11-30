@@ -63,7 +63,9 @@ async function syncNow() {
 
         const isBroken = String(err.message || '').indexOf('Фото отсутствует в локальном хранилище') !== -1;
 
-        if (isBroken) {
+        if (err.identityRequired) {
+          await window.db.updateVisit(visit.clientId, { status:'identity_required', lastError:err.message, progress:null });
+        } else if (isBroken) {
           // Не инкрементим attempts — иначе уйдёт в 60-минутный бэкофф.
           // Пользователь должен сразу увидеть проблему в UI и переснять.
           await window.db.updateVisit(visit.clientId, {
@@ -139,6 +141,7 @@ async function savePingDetail(detail) {
 }
 
 function shouldRetryNow(visit) {
+  if (visit.status === 'identity_required') return false;
   if (!visit.lastAttemptAt) return true;
   const attempts = visit.attempts || 0;
   const delay = RETRY_DELAYS[Math.min(Math.max(attempts - 1, 0), RETRY_DELAYS.length - 1)];
@@ -149,7 +152,7 @@ function shouldRetryNow(visit) {
 async function resetAllAttempts() {
   const all = await window.db.getAllVisits();
   for (const v of all) {
-    if (v.status !== 'synced' && v.status !== 'broken') {
+    if (v.status !== 'synced' && v.status !== 'broken' && v.status !== 'identity_required') {
       await window.db.updateVisit(v.clientId, {
         attempts: 0,
         lastAttemptAt: null,
@@ -232,14 +235,33 @@ function notifyUI() {
   }
 }
 
+async function fetchVisitIdentity(p, clientId) {
+  // Отправляем только сведения о квартире, не результаты и не фото.
+  const body = { clientId, houseId:p.houseId, kvNumber:p.kvNumber, apartmentId:p.apartmentId,
+    apartmentLocation:p.apartmentLocation, section:p.section, floorNumber:p.floorNumber,
+    floorKvNumber:p.floorKvNumber, apartment:{ apartmentId:(p.apartment||{}).apartmentId,
+      section:(p.apartment||{}).section, floor:(p.apartment||{}).floor, numberOnFloor:(p.apartment||{}).numberOnFloor },
+    editedFields:{floor:(p.editedFields||{}).floor} };
+  const res = await postApi('resolveApartmentIdentity', body);
+  const i = res && res.data;
+  if (!i || !['resolved','confirm'].includes(i.status)) throw new Error('Сервер не подтвердил привязку квартиры. Проверьте развёртывание GAS.');
+  if (i.status==='resolved' && (!identityUuid(i.apartmentId) || i.houseId!==p.houseId ||
+      identityNumber(i.kvNumber)!==identityNumber(p.kvNumber) || !i.apartmentLocation ||
+      ['section','floor','numberOnFloor'].some(k=>!identityNumber(i.apartmentLocation[k])) ||
+      [p.apartmentId,(p.apartment||{}).apartmentId].some(id=>identityText(id)&&identityText(id)!==i.apartmentId))) throw new Error('Некорректное подтверждение квартиры');
+  return i;
+}
+
 async function syncVisit(visit) {
-  const original = visit.payload;
-  if (!original || !original.houseId || !original.kvNumber || !visit.clientId) {
-    throw new Error('Не определены литер, квартира или ClientID. Осмотр оставлен в очереди.');
+  let original = visit.payload;
+  if (!original || !visit.clientId) throw new Error('Нет данных осмотра или ClientID');
+  if (original.clientId && original.clientId !== visit.clientId) throw new Error('Идентификаторы осмотра не совпадают');
+  const identity = await fetchVisitIdentity(original, visit.clientId);
+  if (identity.status !== 'resolved') {
+    const err = new Error(identity.reason || 'Уточните квартиру'); err.identityRequired = true; throw err;
   }
-  if (original.clientId && original.clientId !== visit.clientId) {
-    throw new Error('Идентификаторы осмотра не совпадают');
-  }
+  original = identityApply(original, identity);
+  if (!await window.db.updateVisit(visit.clientId,{payload:original})) throw new Error('Не удалось сохранить привязку квартиры');
   const scope = {
     houseId: original.houseId,
     kvNumber: original.kvNumber,
