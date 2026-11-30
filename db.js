@@ -136,6 +136,61 @@ async function setMeta(key, value) {
   } catch (e) { return false; }
 }
 
+function identityText(v) { return String(v == null ? '' : v).trim(); }
+function identityNumber(v) {
+  const t = identityText(v);
+  return /^\d+$/.test(t) && Number.isSafeInteger(Number(t)) && Number(t)>0 ? String(Number(t)) : '';
+}
+function identityUuid(v) { return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(identityText(v)); }
+function identityCandidate(ref, houseId, p) {
+  const fail = reason => ({ status: 'confirm', reason });
+  const apt = p.apartment || {}, loc = p.apartmentLocation || {};
+  const ids = [...new Set([p.apartmentId, apt.apartmentId].map(identityText).filter(Boolean))];
+  if (ids.length > 1 || (ids.length && !identityUuid(ids[0]))) return fail('Противоречивый ApartmentID');
+  const kv = identityNumber(p.kvNumber);
+  if (!houseId || !kv) return fail('Не определены литер или номер квартиры');
+  const matches = Object.entries(ref || {}).filter(([key, r]) => identityNumber(key) === kv);
+  if (matches.length !== 1) return fail('Квартира не найдена однозначно');
+  const r = matches[0][1];
+  const apartmentId = identityText(r.apartmentId);
+  const location = { section: identityNumber(r.section), floor: identityNumber(r.floor), numberOnFloor: identityNumber(r.numberOnFloor) };
+  if (!identityUuid(apartmentId) || Object.values(location).some(x => !x)) return fail('Справочник не содержит подтверждённые ID и координаты');
+  if (Object.values(ref).filter(x => identityText(x.apartmentId) === apartmentId).length !== 1 ||
+      Object.values(ref).filter(x => Object.keys(location).every(k => identityNumber(x[k]) === location[k])).length !== 1) return fail('Дубли в справочнике');
+  if (ids.length && ids[0] !== apartmentId) return fail('ApartmentID не соответствует номеру; требуется проверка администратором');
+  const evidence = { section: [loc.section, p.section, apt.section],
+    floor: [loc.floor, p.floorNumber, apt.floor, (p.editedFields || {}).floor],
+    numberOnFloor: [loc.numberOnFloor, p.floorKvNumber, apt.numberOnFloor] };
+  for (const k of Object.keys(location)) {
+    if (evidence[k].some(v => identityText(v) && identityNumber(v) !== location[k])) return fail('Сохранённые координаты не совпадают: ' + k);
+  }
+  return { status: 'resolved', houseId, kvNumber: kv, apartmentId, apartmentLocation: location };
+}
+function identityApply(p, resolved) {
+  // Не меняем состав обследования, ответы, фото и ClientID.
+  const l = resolved.apartmentLocation;
+  return Object.assign({}, p, { houseId: resolved.houseId, kvNumber: resolved.kvNumber,
+    apartmentId: resolved.apartmentId, apartmentLocation: Object.assign({}, l),
+    section: l.section, floorNumber: l.floor, floorKvNumber: l.numberOnFloor,
+    apartment: Object.assign({}, p.apartment || {}, l, { apartmentId: resolved.apartmentId }) });
+}
+async function resolveCachedIdentity(p) {
+  if (!p || !p.houseId) return { status:'confirm', reason:'Литер не указан' };
+  return identityCandidate(await getReference(p.houseId),p.houseId,p);
+}
+async function findVisitsByApartmentId(houseId, apartmentId) {
+  if (!houseId || !identityUuid(apartmentId)) return [];
+  const ref = await getReference(houseId);
+  return (await getAllVisits()).filter(v => {
+    if(v.hidden || !v.payload || v.payload.houseId!==houseId)return false;
+    const p=v.payload, id=p.apartmentId||(p.apartment||{}).apartmentId;
+    if(id)return id===apartmentId;
+    const i=identityCandidate(ref,houseId,p);
+    return i.status==='resolved'&&i.apartmentId===apartmentId;
+  })
+    .sort((a,b)=>(b.createdAt||'').localeCompare(a.createdAt||''));
+}
+
 // ================= REFERENCE =================
 async function getReference(houseId) {
   try {
@@ -272,6 +327,7 @@ async function getPendingVisits() {
 
   const broken = [];
   for (const v of pending) {
+    if (v.status === 'identity_required') continue;
     const ok = await _visitPhotosIntact(v);
     if (!ok) {
       broken.push(v);
@@ -672,7 +728,8 @@ async function silentUpdateReference() {
           typeof apt === 'object' &&
           Object.prototype.hasOwnProperty.call(apt, 'floor') &&
           Object.prototype.hasOwnProperty.call(apt, 'numberOnFloor') &&
-          Object.prototype.hasOwnProperty.call(apt, 'roomsNum')
+          Object.prototype.hasOwnProperty.call(apt, 'roomsNum') &&
+          identityUuid(apt.apartmentId) && ['section','floor','numberOnFloor'].every(k=>identityNumber(apt[k]))
         );
 
       if (!valid) {
@@ -779,7 +836,7 @@ window.db = {
   saveDraft, saveOfflineVisit, getOfflineVisitsByKv, getAllOfflineVisits, getAllOfflineVisitsInfo,
   clearAllOfflineVisits, loadDraft, clearDraft, hasDraft,
   getMeta, setMeta,
-  getReference, setReference,
+  getReference, setReference, resolveCachedIdentity, findVisitsByApartmentId,
   getRemarks, setRemarks,
   getMarks, setMarks,
   addVisit, enqueueDraftVisit, getVisit, updateVisit, getAllVisits, getPendingVisits, getSyncedVisits,
