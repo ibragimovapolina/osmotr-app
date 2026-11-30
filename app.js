@@ -1,6 +1,6 @@
 // ================= НАСТРОЙКИ =================
 const API_URL = 'https://osmotr-layero-proxy-main.layero.app';
-const APP_VERSION = '2.1.54';
+const APP_VERSION = '2.1.55';
 
 // ================= СОСТОЯНИЕ =================
 const state = {
@@ -189,6 +189,8 @@ async function continueStartup() {
 
 window.onQueueChanged = async function () {
   await refreshQueueStats();
+  if (state.screen === 'queue') state.queueList = await window.db.getAllVisits();
+  if (state.screen === 'visits') state.visitsList = await window.db.getVisibleVisits();
   if (['home', 'queue', 'visits', 'settings'].includes(state.screen)) render();
 };
 
@@ -265,6 +267,7 @@ function render() {
   if (state.screen === 'division')    return renderDivision(app);
   if (state.screen === 'saved')       return renderSaved(app);
   if (state.screen === 'queue')       return renderQueue(app);
+  if (state.screen === 'identityConfirm') return renderIdentityConfirmation(app);
   if (state.screen === 'visits')      return renderVisits(app);
   if (state.screen === 'settings')    return renderSettings(app);
     if (state.screen === 'login')        return renderLogin(app);
@@ -782,7 +785,9 @@ function visitHouseLabel(v) {
 function visitLocationLabel(v) {
   const p = v.payload || {};
   const section = p.section || (p.apartment || {}).section;
+  const l = p.apartmentLocation || p.apartment || {};
   return visitHouseLabel(v) + (section ? ' · Секция ' + section : '') +
+    (l.floor ? ' · Этаж ' + l.floor : '') + (l.numberOnFloor ? ' · №' + l.numberOnFloor + ' на этаже' : '') +
     ' · Кв. ' + (p.kvNumber || '—');
 }
 
@@ -856,6 +861,7 @@ function renderVisitCard(v) {
   let statusClass = 'pending';
   let statusText = '⏳ В очереди';
   if (v.status === 'synced') { statusClass = 'synced'; statusText = '✅ Отправлен'; }
+  else if (v.status === 'identity_required') { statusClass = 'error'; statusText = 'Уточните квартиру'; }
   else if (v.status === 'error') { statusClass = 'error'; statusText = '❌ Ошибка'; }
   else if (v.status === 'broken') { statusClass = 'error'; statusText = '🧩 Не хватает фото'; }
   else if (v.status === 'syncing') { statusClass = 'pending'; statusText = '📤 Отправляется'; }
@@ -995,6 +1001,7 @@ function renderQueue(app) {
       else if (v.progress && v.progress.stage === 'submit') statusText = '📤 Отправка данных осмотра…';
       else statusText = '📤 Отправляется…';
     } else if (v.status === 'broken') statusText = '🧩 Не хватает фото: ' + (v.lastError || 'переснимите и отправьте заново');
+    else if (v.status === 'identity_required') statusText = 'Уточните квартиру: ' + (v.lastError || '');
     else if (v.status === 'error') statusText = '❌ Ошибка (попыток: ' + attempts + '): ' + (v.lastError || '—');
     else statusText = v.status;
     const photoCount = countVisitPhotos(v);
@@ -1006,7 +1013,9 @@ function renderQueue(app) {
         <p style="font-size:13px;color:#5f6368;margin:8px 0;">📷 Фото: ${photoCount}</p>
                       <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;">
           <button class="btn btn-secondary" onclick="showVisitPreview('${escapeAttr(v.clientId)}')">👁 Посмотреть</button>
-          ${v.status === 'broken'
+          ${v.status === 'identity_required'
+            ? `<button class="btn btn-primary" onclick="openIdentityConfirmation('queue','${escapeAttr(v.clientId)}')">Уточнить квартиру</button>`
+            : v.status === 'broken'
             ? `<button class="btn btn-primary" onclick="recoverBrokenVisit('${escapeAttr(v.clientId)}')">✏️ Исправить</button>
                <button class="btn btn-secondary" onclick="deleteBrokenVisit('${escapeAttr(v.clientId)}')">🗑 Удалить</button>`
             : `${navigator.onLine ? `<button class="btn btn-secondary" onclick="sendVisitNow('${escapeAttr(v.clientId)}')">📤 Отправить этот</button>` : ''}
@@ -1081,9 +1090,109 @@ async function showDiagnostics() {
   } catch (err) { alert('Ошибка диагностики: ' + err.message); }
 }
 
+async function openIdentityConfirmation(kind, clientId) {
+  if (!navigator.onLine) { alert('Для подтверждения нужен интернет. Данные сохранены.'); return; }
+  const record = kind==='draft' ? await window.db.loadDraft(true) : await window.db.getVisit(clientId);
+  if (!record || (kind==='queue' && record.status!=='identity_required')) { alert('Осмотр изменился. Обновите список.'); return; }
+  const p = kind==='draft' ? record.form : record.payload;
+  if (!p) return;
+  try {
+    const response = await apiGet('getHouses');
+    const houses = response.data;
+    if (!Array.isArray(houses) || !houses.length) throw new Error('Нет списка литеров');
+    state.identityConfirmation = {kind, record, houses, houseId:p.houseId||'', kv: p.kvNumber||'', ref:null, busy:false, seq:0};
+    state.screen='identityConfirm'; render();
+    if (state.identityConfirmation.houseId) await loadIdentityChoices();
+  } catch(e) { alert(e.message); }
+}
+function renderIdentityConfirmation(app) {
+  const c=state.identityConfirmation;
+  if (!c) return;
+  const p=c.kind==='draft'?c.record.form:c.record.payload;
+  const old=p.apartmentLocation||p.apartment||{};
+  const opt=(value,label,selected)=>`<option value="${escapeAttr(value)}" ${selected?'selected':''}>${escapeHtml(label)}</option>`;
+  const entries=Object.entries(c.ref||{}).sort((a,b)=>a[0].localeCompare(b[0],undefined,{numeric:true}));
+  const fixedId=p.apartmentId||(p.apartment||{}).apartmentId;
+  const choices=fixedId?entries.filter(([k,r])=>r.apartmentId===fixedId):entries;
+  const apt=c.ref&&c.ref[c.kv];
+  const valid=apt&&choices.some(([k])=>k===c.kv)&&identityUuid(apt.apartmentId);
+  app.innerHTML=`<div class="card"><h2>Уточните квартиру</h2>
+    <p>Замечания, объёмы и фотографии сохранены. Выберите фактическое местоположение.</p>
+    <p>Было: ${escapeHtml(p.houseId||'литер не указан')} · Кв. ${escapeHtml(p.kvNumber||'—')} · Секция ${escapeHtml(old.section||p.section||'—')} · Этаж ${escapeHtml(old.floor||'—')} · №${escapeHtml(old.numberOnFloor||'—')} на этаже</p>
+    <label class="field-label">Литер</label><select class="field-input" ${c.busy?'disabled':''} onchange="changeIdentityHouse(this.value)">${opt('','Выберите литер',!c.houseId)}${c.houses.map(h=>opt(h.id,h.name||h.id,h.id===c.houseId)).join('')}</select>
+    <label class="field-label">Квартира</label><select class="field-input" ${!c.ref||c.busy?'disabled':''} onchange="state.identityConfirmation.kv=this.value;render()">${opt('','Выберите квартиру',!valid)}${choices.map(([k,r])=>opt(k,'№'+k+' · С'+r.section+' · Э'+r.floor+' · №'+r.numberOnFloor+' на этаже',k===c.kv)).join('')}</select>
+    ${c.busy?'<p>Проверяем…</p>':''}
+    <button class="btn btn-primary" ${!valid||c.busy?'disabled':''} onclick="confirmIdentitySelection()">Подтвердить квартиру</button>
+    <button class="btn btn-secondary" ${c.busy?'disabled':''} onclick="cancelIdentityConfirmation()">Уточнить позже</button></div>`;
+}
+async function changeIdentityHouse(houseId) {
+  const c=state.identityConfirmation;if(!c||c.busy)return;c.houseId=houseId;c.kv='';c.ref=null;render();await loadIdentityChoices();
+}
+async function loadIdentityChoices() {
+  const c=state.identityConfirmation;if(!c||!c.houseId)return;
+  const seq=++c.seq;c.busy=true;render();
+  try { const r=await apiGet('getReference',{houseId:c.houseId},30000);
+    if(state.identityConfirmation!==c||seq!==c.seq)return;
+    if(!r.data||!Object.keys(r.data).length||!Object.values(r.data).every(x=>identityUuid(x.apartmentId)))throw new Error('Обновите справочник на сервере');
+    c.ref=r.data;
+  } catch(e){alert(e.message);} finally{if(state.identityConfirmation===c&&seq===c.seq){c.busy=false;render();}}
+}
+async function cancelIdentityConfirmation() {
+  const c=state.identityConfirmation;if(!c||c.busy)return;
+  state.identityConfirmation=null;
+  if(c.kind==='queue') await showQueue(); else {state.screen='home';render();}
+}
+async function confirmIdentitySelection() {
+  const c=state.identityConfirmation;if(!c||c.busy||!c.ref)return;
+  const r=identityCandidate(c.ref,c.houseId,{kvNumber:c.kv});
+  if(r.status!=='resolved'){alert(r.reason);return;}
+  const p=c.kind==='draft'?c.record.form:c.record.payload;
+  const previousIds=[p.apartmentId,(p.apartment||{}).apartmentId].filter(Boolean);
+  if(previousIds.some(id=>id!==r.apartmentId)){alert('Нельзя заменить постоянный ID. Обратитесь к администратору.');return;}
+  if(!confirm('Подтвердить: '+c.houseId+', квартира '+c.kv+', секция '+r.apartmentLocation.section+', этаж '+r.apartmentLocation.floor+', номер на этаже '+r.apartmentLocation.numberOnFloor+'? Состав осмотра и существующие ссылки фото не изменятся.'))return;
+  c.busy=true;render();
+  try {
+    const next=identityApply(p,r);
+    // Явное подтверждение устраняет конфликт старых координат; не меняет остальную форму.
+    if(next.editedFields){next.editedFields=Object.assign({},next.editedFields);delete next.editedFields.floor;}
+    next.identityBeforeConfirmation={houseId:p.houseId||'',kvNumber:p.kvNumber||'',apartmentLocation:p.apartmentLocation||{section:(p.apartment||{}).section,floor:(p.apartment||{}).floor,numberOnFloor:(p.apartment||{}).numberOnFloor}};
+    const id=c.kind==='draft'?c.record.draftId:c.record.clientId;
+    if(!id)throw new Error('Отсутствует ClientID');
+    const verified=await fetchVisitIdentity(next,id);
+    if(verified.status!=='resolved')throw new Error(verified.reason);
+    if(c.kind==='queue') {
+      const current=await window.db.getVisit(id);
+      if(!current||current.status!=='identity_required'||JSON.stringify(current.payload)!==JSON.stringify(p))throw new Error('Осмотр изменился. Откройте его заново.');
+      if(!await window.db.updateVisit(id,{payload:next,status:'pending',attempts:0,lastAttemptAt:null,lastError:'',progress:null}))throw new Error('Не удалось сохранить привязку');
+      state.identityConfirmation=null;await showQueue();window.sync.syncNow().catch(()=>{});
+    } else {
+      const current=await window.db.loadDraft(true);
+      if(!current||current.draftId!==id||JSON.stringify(current.form)!==JSON.stringify(p))throw new Error('Черновик изменился. Откройте его заново.');
+      const draft=Object.assign({},current,{form:next});
+      if(!await window.db.saveDraft(draft))throw new Error('Не удалось сохранить привязку');
+      state.identityConfirmation=null;state.pendingDraft=null;restoreDraft(draft);render();
+    }
+  } catch(e){alert(e.message);} finally{if(state.identityConfirmation===c){c.busy=false;render();}}
+}
+
 async function continueDraft() {
   if (!state.pendingDraft) return;
-  restoreDraft(state.pendingDraft);
+  const draft = state.pendingDraft;
+  let identity = await window.db.resolveCachedIdentity(draft.form);
+  if (navigator.onLine && draft.draftId) {
+    try { identity = await fetchVisitIdentity(draft.form,draft.draftId); }
+    catch(e) { console.warn('Проверка квартиры:', e.message); }
+  }
+  if (state.pendingDraft !== draft || state.screen !== 'home') return;
+  if (identity.status === 'resolved') {
+    const next = Object.assign({},draft,{form:identityApply(draft.form,identity)});
+    if (!await window.db.saveDraft(next)) { alert('Не удалось сохранить привязку'); return; }
+    restoreDraft(next);
+  } else {
+    if (navigator.onLine) { await openIdentityConfirmation('draft'); return; }
+    alert('Квартиру нужно будет подтвердить при подключении к интернету. Черновик можно продолжить офлайн.');
+    restoreDraft(draft);
+  }
   state.pendingDraft = null;
   render();
   window.scrollTo(0, 0);
@@ -1276,7 +1385,8 @@ async function getSectionReference(houseId) {
   if (!houseId) throw new Error('Сначала выберите дом');
   let ref = await window.db.getReference(houseId);
   const valid = r => r && Object.keys(r).length > 0 &&
-    Object.values(r).every(a => a && typeof a === 'object' && 'section' in a);
+    Object.values(r).every(a => a && typeof a === 'object' && identityUuid(a.apartmentId) &&
+      ['section','floor','numberOnFloor'].every(k=>identityNumber(a[k])));
   if (!valid(ref) && navigator.onLine) {
     const res = await apiGet('getReference', { houseId }, 30000);
     ref = res.data;
@@ -1392,7 +1502,11 @@ function scheduleApartmentSearch() {
       state.form.kvNumber = kv;
       state.form.apartment = apt;
       renderKvResultBlock();
-      btn.disabled = false;
+      const prior = await window.db.findVisitsByApartmentId(houseId,apt.apartmentId);
+      if (state.screen === 'newVisitKv' && state.form.houseId === houseId && state.form.apartment === apt && document.getElementById('kvResult') === result) {
+        if (prior.length) { const info=document.createElement('p'); info.className='hint'; info.textContent='Осмотров этой квартиры на телефоне: '+prior.length; result.appendChild(info); }
+        btn.disabled = false;
+      }
     } catch (err) { if (current()) result.textContent = err.message; }
   }, 400);
 }
@@ -1548,10 +1662,14 @@ async function onKvNext() {
     if (matches.length !== 1) throw new Error('Квартира не найдена однозначно в справочнике');
     const [kv, apt] = matches[0];
     const original = state.apartmentSelectionOriginal;
+    const selected = identityCandidate(ref,candidate.houseId,{kvNumber:kv});
+    if (selected.status !== 'resolved') throw new Error('Обновите справочник: '+selected.reason);
+    const oldId = original && (original.form.apartmentId || (original.form.apartment||{}).apartmentId);
     const same = original && original.form.houseId === candidate.houseId &&
-      original.form.kvNumber === kv;
+      (oldId ? oldId === selected.apartmentId : original.form.kvNumber === kv);
     state.form = Object.assign({}, candidate, {
       kvNumber: kv, apartment: Object.assign({}, apt),
+      apartmentId: selected.apartmentId, apartmentLocation: selected.apartmentLocation,
       section: String(apt.section ?? '').trim(),
       floorNumber: String(apt.floor ?? ''),
       floorKvNumber: String(apt.numberOnFloor ?? ''),
@@ -1585,7 +1703,7 @@ function renderNewVisitRef(app) {
     <div class="card">
       <div class="step-header"><div class="step-progress">Шаг 2</div><h2>Справочные данные</h2><p>Проверьте данные из справочника.</p></div>
       <div class="field-group"><label class="field-label">Площадь, кв.м</label><input class="field-input" type="text" inputmode="decimal" value="${escapeHtml(val('area', apt.area))}" oninput="onRefEdit('area', this.value)"></div>
-      <div class="field-group"><label class="field-label">Этаж</label><input class="field-input" type="text" inputmode="numeric" value="${escapeHtml(val('floor', apt.floor))}" oninput="onRefEdit('floor', this.value)"></div>
+      <div class="field-group"><label class="field-label">Местоположение квартиры</label><div class="field-input">Секция ${escapeHtml(apt.section || '—')} · Этаж ${escapeHtml(apt.floor || '—')} · №${escapeHtml(apt.numberOnFloor || '—')} на этаже</div><p class="hint">Для изменения квартиры вернитесь к её выбору.</p></div>
       <div class="field-group"><label class="field-label">Комнатность</label><input class="field-input" type="text" value="${escapeHtml(val('rooms', apt.rooms))}" oninput="onRefEdit('rooms', this.value)"></div>
       <div class="field-group"><label class="field-label">Комнат (число)</label><input class="field-input" id="roomsNumInput" type="text" inputmode="numeric" value="${escapeHtml(val('roomsNum', apt.roomsNum))}" oninput="onRefEditRoomsNum(this.value)"></div>
       <div class="field-group"><label class="field-label">Санузлов</label><input class="field-input" type="text" inputmode="numeric" value="${escapeHtml(val('bathrooms', apt.bathrooms))}" oninput="onRefEdit('bathrooms', this.value)"></div>
@@ -1682,6 +1800,8 @@ async function onRefNext() {
   document.getElementById('app').innerHTML = '<div class="loading">Загрузка...</div>';
   try {
     const apartment = Object.assign({}, candidate.apartment, candidate.editedFields);
+    // Координаты относятся к выбранной квартире, а не к редактируемому составу.
+    if (candidate.apartmentLocation) Object.assign(apartment,candidate.apartmentLocation,{apartmentId:candidate.apartmentId});
     const data = await getFormDataSmart(apartment);
     const divisions = data && data.divisions;
     if (!Array.isArray(divisions) || !divisions.length ||
@@ -2344,7 +2464,7 @@ function onDivisionBack() {
 // ================= ОТПРАВКА =================
 async function submitVisit() {
   if (state.isSubmitting) return;
-  if (!state.form.houseId || !state.form.kvNumber || !state.draftId || !state.form.apartment) {
+  if (!state.form.kvNumber || !state.draftId || !state.form.apartment) {
     alert('В осмотре отсутствуют данные литера, квартиры или черновика. Отправка остановлена.');
     return;
   }
@@ -2432,7 +2552,11 @@ async function submitVisit() {
 
     const payload = {
             houseId: state.form.houseId,
+      apartmentId: state.form.apartmentId || (state.form.apartment||{}).apartmentId || '',
+      apartmentLocation: state.form.apartmentLocation || null,
+      identityBeforeConfirmation: state.form.identityBeforeConfirmation || null,
       section: state.form.section || '',
+      floorNumber: state.form.floorNumber || '', floorKvNumber: state.form.floorKvNumber || '',
       apartment: state.form.apartment,
       divisions: state.form.divisions,
       email: state.user.name || 'осмотрщик',
@@ -2496,6 +2620,9 @@ function saveInspectionDraft(form, screen) {
   const draft = {
     form: {
       houseId: form.houseId, section: form.section,
+      apartmentId: form.apartmentId || (form.apartment||{}).apartmentId || '',
+      apartmentLocation: form.apartmentLocation || null,
+      identityBeforeConfirmation: form.identityBeforeConfirmation || null,
       floorNumber: form.floorNumber, floorKvNumber: form.floorKvNumber,
       kvNumber: form.kvNumber, apartment: form.apartment, editedFields: form.editedFields,
       divisions: form.divisions, currentDivisionIndex: form.currentDivisionIndex,
@@ -2532,7 +2659,10 @@ async function checkDraftOnStart() {
 function restoreDraft(draft) {
   if (!draft || !draft.form) return;
    state.form = { houseId: draft.form.houseId || '', section: draft.form.section || '', floorNumber: draft.form.floorNumber || '', floorKvNumber: draft.form.floorKvNumber || '', kvNumber: draft.form.kvNumber || '', apartment: draft.form.apartment || null, editedFields: draft.form.editedFields || {}, divisions: draft.form.divisions || [], currentDivisionIndex: draft.form.currentDivisionIndex || 0, results: draft.form.results || {}, uploading: {}, comments: draft.form.comments || '', extraPhotos: draft.form.extraPhotos || [], sourceVisitId: draft.form.sourceVisitId || null };
-    state.form.sourceVisitId = null; // <--- ДОБАВИТЬ ЭТУ СТРОКУ
+  state.form.apartmentId = draft.form.apartmentId || (draft.form.apartment||{}).apartmentId || '';
+  state.form.apartmentLocation = draft.form.apartmentLocation || null;
+  state.form.identityBeforeConfirmation = draft.form.identityBeforeConfirmation || null;
+  state.form.sourceVisitId = null; // <--- ДОБАВИТЬ ЭТУ СТРОКУ
   state.draftId = draft.draftId || window.db.uuid();
   state.screen = draft.screen || 'newVisitKv';
   if (!state.form.apartment && state.screen === 'newVisitRef') state.screen = 'newVisitKv';
@@ -2828,6 +2958,9 @@ function renderPhotoLightbox() {
 // ================= ДЕЙСТВИЯ ИЗ КАРТОЧКИ ОЧЕРЕДИ =================
 async function sendVisitNow(clientId) {
   if (!navigator.onLine) { alert('Нет интернета. Дождитесь подключения.'); return; }
+  const current = await window.db.getVisit(clientId);
+  if (current && current.status === 'identity_required') { await openIdentityConfirmation('queue',clientId); return; }
+  if (!current || current.status === 'syncing' || current.status === 'synced') return;
   if (!confirm('Отправить этот осмотр сейчас?')) return;
   try {
     await window.db.updateVisit(clientId, { attempts: 0, lastAttemptAt: null, status: 'pending', lastError: '' });
@@ -3005,6 +3138,8 @@ async function deleteBrokenVisit(clientId) {
 }
 
 async function resetVisitAttempts(clientId) {
+  const current=await window.db.getVisit(clientId);
+  if (!current || ['identity_required','syncing','synced'].includes(current.status)) return;
   await window.db.updateVisit(clientId, { attempts: 0, lastAttemptAt: null, status: 'pending', lastError: '' });
   state.queueList = await window.db.getAllVisits();
   await refreshQueueStats();
