@@ -264,6 +264,7 @@ function render() {
   if (state.screen === 'newVisitHouse') return renderNewVisitHouse(app);
   if (state.screen === 'newVisitKv')  return renderNewVisitKv(app);
   if (state.screen === 'newVisitRef') return renderNewVisitRef(app);
+  if (state.screen === 'composition') return renderComposition(app);
   if (state.screen === 'division')    return renderDivision(app);
   if (state.screen === 'saved')       return renderSaved(app);
   if (state.screen === 'queue')       return renderQueue(app);
@@ -729,12 +730,12 @@ async function updateReferenceNow() {
   try {
     const counts = await window.db.silentUpdateReference();
 
+    const c = counts.constructorUpdate;
     state.settingsMessage = {
-      type: 'ok',
+      type: c && !c.ok ? 'error' : 'ok',
       text: 'Справочники обновлены: ' +
-        counts.map(x =>
-          x.house + ' — ' + x.count + ' квартир'
-        ).join('; ')
+        counts.map(x => x.house + ' — ' + x.count + ' квартир').join('; ') +
+        (c ? (c.ok ? '. Конструктор: ' + c.roomCount + ' типов помещений сохранено.' : '. Конструктор не обновлён: ' + c.error) : '')
     };
 
   } catch (err) {
@@ -1674,6 +1675,7 @@ async function onKvNext() {
       floorNumber: String(apt.floor ?? ''),
       floorKvNumber: String(apt.numberOnFloor ?? ''),
       editedFields: same ? Object.assign({}, original.form.editedFields) : {},
+      composition: same ? (original.form.composition || null) : null,
       sourceVisitId: same ? original.form.sourceVisitId : null
     });
     state.draftId = previousId || window.db.uuid();
@@ -1692,6 +1694,7 @@ async function onKvNext() {
 // ================= ШАГ 2 =================
 function renderNewVisitRef(app) {
   state.isSubmittingRef = false;
+  if (!usesLegacyComposition()) return renderConstructorRef(app);
   const apt = state.form.apartment || {};
   const edited = state.form.editedFields || {};
   const val = (field, fallback) => edited[field] !== undefined ? edited[field] : (fallback || '');
@@ -1782,7 +1785,11 @@ function reconcileInspection(oldForm, divisions) {
   return { results, removed, removeIds };
 }
 
-async function onRefNext() {
+async function onLegacyRefNext() {
+  if(isConstructorInspection(state.apartmentSelectionOriginal?state.apartmentSelectionOriginal.form:state.form)){
+    alert('Для новой формы изменение квартиры или состава подключается следующим этапом.');
+    return;
+  }
   if (state.apartmentTransition || state.isSubmittingRef || state.isSubmitting ||
       state.screen !== 'newVisitRef' || !state.draftId || !state.form.apartment ||
       !state.form.houseId || !state.form.kvNumber) return;
@@ -1885,17 +1892,20 @@ async function backToKv() {
 }
 
 async function goHome() {
+
+  if(state.compositionEdit)return cancelCompositionEdit();
   if (state.apartmentTransition || state.isSubmitting || _deletingPhoto ||
       Object.keys(state.form.uploading || {}).length) {
     alert('Дождитесь сохранения данных.');
     return;
   }
   clearTimeout(_autoSaveTimeout);
-  if (state.apartmentSelectionOriginal) {
+  if (state.apartmentSelectionOriginal)
+{
     cancelApartmentSelection();
     return;
   }
-  if (['newVisitRef', 'division'].includes(state.screen) && state.draftId) {
+  if (['newVisitRef', 'composition', 'division'].includes(state.screen) && state.draftId) {
     if (!await autoSave()) {
       alert('Не удалось сохранить черновик.');
       return;
@@ -1918,7 +1928,8 @@ function renderDivision(app) {
   const div = divs[idx];
   if (!div) { app.innerHTML = `<div class="error-box">Раздел не найден.</div>`; return; }
   const totalDivisions = divs.length;
-  const progressText = `Шаг ${idx + 3} из ${totalDivisions + 2}`;
+  const offset = isConstructorInspection(state.form) ? 4 : 3;
+  const progressText = `Шаг ${idx + offset} из ${totalDivisions + offset - 1}`;
   const isLast = (idx + 1 === totalDivisions);
   if (div.key === 'dopolnitelno') return renderExtraInfo(app, div, progressText, isLast);
   const objectsHtml = div.objects.map(obj => renderObjectCard(div.key, obj)).join('');
@@ -1926,8 +1937,16 @@ function renderDivision(app) {
     <div class="card">
       <div class="step-header"><div class="step-progress">${progressText}</div><h2>${escapeHtml(div.title)}</h2><p>Отметьте замечания по каждому объекту.</p></div>
       <div class="objects-list" id="objectsList">${objectsHtml || '<div class="hint">В этом разделе нет объектов.</div>'}</div>
-      <button class="btn btn-primary btn-large" onclick="onDivisionNext()">${isLast ? '✓ Завершить и отправить' : 'Далее →'}</button>
-      <button class="btn btn-secondary" onclick="onDivisionBack()">← Назад</button>
+      <button class="btn btn-primary btn-large" onclick="onDivisionNext()">${isLast ? (isConstructorInspection(state.form)?'Сохранить черновик':'✓ Завершить и отправить') : 'Далее →'}</button>
+      <button class="btn btn-secondary" onclick="onDivisionBack()">
+${isConstructorInspection(state.form)&&state.form.currentDivisionIndex===0?'← Состав квартиры':'← Назад'}
+</button>
+
+      ${isConstructorInspection(state.form)?'<button class="btn btn-secondary" onclick="openCompositionEdit()">Изменить состав квартиры</button>':''}
+      
+${isConstructorInspection(state.form)?'<button class="btn btn-secondary" onclick="goHome()">Сохранить черновик и выйти</button>':''}
+
+
     </div>
   `;
 }
@@ -2275,8 +2294,16 @@ function renderExtraInfo(app, div, progressText, isLast) {
           </label>
         </div>
       </div>
-      <button class="btn btn-primary btn-large" onclick="onDivisionNext()">${isLast ? '✓ Завершить и отправить' : 'Далее →'}</button>
-      <button class="btn btn-secondary" onclick="onDivisionBack()">← Назад</button>
+      <button class="btn btn-primary btn-large" onclick="onDivisionNext()">${isLast ? (isConstructorInspection(state.form)?'Сохранить черновик':'✓ Завершить и отправить') : 'Далее →'}</button>
+      <button class="btn btn-secondary" onclick="onDivisionBack()">
+${isConstructorInspection(state.form)&&state.form.currentDivisionIndex===0?'← Состав квартиры':'← Назад'}
+</button>
+
+      ${isConstructorInspection(state.form)?'<button class="btn btn-secondary" onclick="openCompositionEdit()">Изменить состав квартиры</button>':''}
+      
+${isConstructorInspection(state.form)?'<button class="btn btn-secondary" onclick="goHome()">Сохранить черновик и выйти</button>':''}
+
+
     </div>
   `;
 }
@@ -2363,8 +2390,11 @@ function removeExtraPhoto(index) {
 }
 
 // ================= НАВИГАЦИЯ =================
+
 async function onDivisionNext() {
-  const div = state.form.divisions[state.form.currentDivisionIndex];
+  if(state.apartmentTransition||state.compositionEdit||state.isSubmitting||_deletingPhoto||Object.keys(state.form.uploading||{}).length)return;
+  const div
+ = state.form.divisions[state.form.currentDivisionIndex];
   if (!div) return;
   
   if (div.key === 'dopolnitelno') {
@@ -2456,13 +2486,21 @@ function onDivisionBack() {
     render();
     window.scrollTo(0, 0);
   } else {
+
+    if(isConstructorInspection(state.form))return openCompositionEdit();
     state.screen = 'newVisitRef';
+
     render();
   }
   autoSave();
 }
 // ================= ОТПРАВКА =================
 async function submitVisit() {
+  // Временная защита до подключения серверной записи конструктора.
+  if(isConstructorInspection(state.form)){
+    alert('Отправка новой формы пока не подключена. Осмотр остаётся в черновике.');
+    return goHome();
+  }
   if (state.isSubmitting) return;
   if (!state.form.kvNumber || !state.draftId || !state.form.apartment) {
     alert('В осмотре отсутствуют данные литера, квартиры или черновика. Отправка остановлена.');
@@ -2625,6 +2663,7 @@ function saveInspectionDraft(form, screen) {
       identityBeforeConfirmation: form.identityBeforeConfirmation || null,
       floorNumber: form.floorNumber, floorKvNumber: form.floorKvNumber,
       kvNumber: form.kvNumber, apartment: form.apartment, editedFields: form.editedFields,
+      composition: form.composition || null,
       divisions: form.divisions, currentDivisionIndex: form.currentDivisionIndex,
       results: form.results, comments: form.comments, extraPhotos: form.extraPhotos,
       sourceVisitId: form.sourceVisitId
@@ -2636,8 +2675,10 @@ function saveInspectionDraft(form, screen) {
 
 function autoSave(force = false) {
   clearTimeout(_autoSaveTimeout);
-  if (state.apartmentSelectionOriginal ||
-      !['newVisitRef', 'division'].includes(state.screen) ||
+
+  if (state.compositionEdit || state.apartmentSelectionOriginal ||
+      !['newVisitRef', 'composition', 'division'].includes(state.screen)
+ ||
       !state.draftId || (!force && state.isSubmitting)) return Promise.resolve(false);
   return saveInspectionDraft(state.form, state.screen);
 }
@@ -2662,6 +2703,7 @@ function restoreDraft(draft) {
   state.form.apartmentId = draft.form.apartmentId || (draft.form.apartment||{}).apartmentId || '';
   state.form.apartmentLocation = draft.form.apartmentLocation || null;
   state.form.identityBeforeConfirmation = draft.form.identityBeforeConfirmation || null;
+  state.form.composition = draft.form.composition || null;
   state.form.sourceVisitId = null; // <--- ДОБАВИТЬ ЭТУ СТРОКУ
   state.draftId = draft.draftId || window.db.uuid();
   state.screen = draft.screen || 'newVisitKv';
@@ -3879,4 +3921,205 @@ function iconCamera(size) {
 function iconDownload(size) {
   const s = size || 24;
   return `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`;
+}
+
+// Экран состава. До этапа динамической формы только проверка, без отправки.
+function renderConstructorRef(app) {
+  const a=state.form.apartment||{}, e=state.form.editedFields||{};
+  const v=k=>e[k]!==undefined?e[k]:a[k];
+  app.innerHTML=`<div class="card"><div class="step-header"><div class="step-progress">Шаг 2</div><h2>Справочные данные</h2></div>
+  <div class="apartment-preview"><strong>Квартира №${escapeHtml(state.form.kvNumber)}</strong><br>Секция ${escapeHtml(a.section)} · Этаж ${escapeHtml(a.floor)} · №${escapeHtml(a.numberOnFloor)} на этаже</div>
+  <div class="field-group"><label class="field-label">Площадь, кв.м</label><input class="field-input" type="text" inputmode="decimal" value="${escapeHtml(v('area'))}" oninput="onRefEdit('area',this.value)"></div>
+  <div class="field-group"><label class="field-label">Комнатность</label><input class="field-input" value="${escapeHtml(v('rooms'))}" oninput="onRefEdit('rooms',this.value)"></div>
+  <button class="btn btn-primary" onclick="onRefNext()">Далее →</button><button class="btn btn-secondary" onclick="backToKv()">← Назад</button></div>`;
+}
+function usesLegacyComposition() {
+  const f=state.apartmentSelectionOriginal?state.apartmentSelectionOriginal.form:state.form;
+  return !!((f.divisions||[]).length||Object.keys(f.results||{}).length);
+}
+async function onRefNext() {
+  if (usesLegacyComposition()) return onLegacyRefNext();
+  if(state.apartmentTransition||state.isSubmitting||state.screen!=='newVisitRef'||!state.draftId)return;
+  clearTimeout(_autoSaveTimeout);state.apartmentTransition=true;
+  try {
+    const f=state.form;
+    let c=f.composition;
+    if(!window.inspectionComposition.matches(c,f)){
+      const cache=await window.db.getInspectionConstructorCache();
+      if(!cache||!cache.bundle)throw new Error('Конструктор не загружен. Обновите справочник при подключении к интернету.');
+      c=window.inspectionComposition.create(cache.bundle,f);
+    }
+    window.inspectionComposition.model(c);
+    const next={...f,composition:c};
+    if(!await saveInspectionDraft(next,'composition'))throw new Error('Не удалось сохранить состав квартиры');
+    state.form=next;state.apartmentSelectionOriginal=null;state.screen='composition';
+    state.compositionExpanded={};
+  }catch(e){alert(e.message);}finally{state.apartmentTransition=false;render();window.scrollTo(0,0);}
+}
+function renderCompositionControl(c,control){
+  const {field,label,kind}=control;
+  const val=c.values[field];
+  const data=`data-field="${escapeHtml(field)}"`;
+  if(kind==='choice')return `<div class="field-group"><label class="field-label">${escapeHtml(label)}</label><select class="field-input" ${data} onchange="setCompositionValue(this.dataset.field,this.value)"><option value="">Не указано</option>${control.options.map(v=>`<option value="${escapeHtml(v)}" ${String(val??'').trim().toLowerCase()===v.trim().toLowerCase()?'selected':''}>${escapeHtml(v)}</option>`).join('')}</select></div>`;
+  const n=window.inspectionComposition.count(val,kind==='flag');
+  if(kind==='flag')return `<div class="field-group"><label class="field-label">${escapeHtml(label)}</label><select class="field-input" ${data} onchange="setCompositionValue(this.dataset.field,this.value)"><option value="">Не указано</option><option value="1" ${n===1?'selected':''}>Есть</option><option value="0" ${n===0?'selected':''}>Нет</option></select></div>`;
+  const locked=field==='Комнат (число)'&&String(c.values['Тип кухни']||'').trim().toLowerCase()==='кухня-ниша';
+  return `<div style="display:flex;align-items:center;gap:8px;margin:12px 0"><span style="flex:1">${escapeHtml(label)}</span><button class="chip" ${data} ${n===0?'disabled':''} onclick="stepComposition(this.dataset.field,-1)">−</button><strong style="min-width:24px;text-align:center;${n===null?'color:#a66a00':''}">${n===null?'?':n}</strong><button class="chip" ${data} ${locked||n>=50?'disabled':''} onclick="stepComposition(this.dataset.field,1)">+</button></div>${n===null?'<p style="font-size:12px">«−» — указать 0, «+» — указать 1.</p>':''}`;
+}
+
+function renderComposition(app){
+  const editing=!!state.compositionEdit;
+  const c=editing?state.compositionEdit.composition:state.form.composition;
+
+  try{
+    if(!window.inspectionComposition.matches(c,state.form))throw new Error('Состав не соответствует квартире');
+    const m=window.inspectionComposition.model(c);
+    const expanded=state.compositionExpanded||{};
+    app.innerHTML=`<div class="card"><div class="step-header">
+<div class="step-progress">${editing?'Изменение осмотра':'Шаг 3'}</div><h2>Состав квартиры</h2>
+<p>Квартира №${escapeHtml(state.form.kvNumber)}. Изменения только для текущего осмотра.</p></div>${m.top.map(x=>renderCompositionControl(c,x)).join('')}</div>
+    <div class="card"><h2>Объекты в помещениях</h2>${m.rooms.map(r=>`<div class="object-card"><button class="list-row" data-room="${escapeHtml(r.id)}" onclick="toggleCompositionRoom(this.dataset.room)">${escapeHtml(r.title)} <span style="margin-left:auto">${expanded[r.id]?'−':'+'}</span></button>${expanded[r.id]?r.controls.map(x=>renderCompositionControl(c,x)).join('')+r.types.map(t=>`<div class="field-group">${t.extra?`<button class="btn btn-secondary" data-field="${escapeHtml(t.field)}" onclick="trimCompositionTypes(this.dataset.field)">Убрать лишние типы конструкций</button>`:''}${t.ids.map((id,i)=>`<label class="field-label">Конструкция №${i+1}</label><select class="field-input" data-field="${escapeHtml(t.field)}" data-index="${i}" onchange="setCompositionType(this.dataset.field,Number(this.dataset.index),this.value)"><option value="">Выберите тип</option>${t.options.map(o=>`<option value="${escapeHtml(o.id)}" ${id===o.id?'selected':''}>${escapeHtml(o.label)}</option>`).join('')}</select>`).join('')}</div>`).join('')+(!r.controls.length&&!r.types.length?'<p>Стандартные объекты по правилам конструктора.</p>':''):''}</div>`).join('')}</div>
+    <div class="card"><h2>Всего помещений: ${m.rooms.length}</h2>${m.issues.length?`<div class="error-box">Требуется уточнить:<br>${m.issues.map(escapeHtml).join('<br>')}</div>`:'<p>Все необходимые параметры указаны.</p>'}<button class="btn btn-primary" 
+onclick="checkCompositionBeforeStart()">${editing?'Применить изменения':'Начать обследование'}</button><button class="btn btn-secondary" onclick="backFromComposition()">${editing?'Отменить изменения':'← Справочные данные'}</button>${editing?'':'<button class="btn btn-secondary" onclick="goHome()">На главную</button>'}
+</div>`;
+  }catch(e){app.innerHTML=`<div class="card"><div class="error-box">${escapeHtml(e.message)}</div><button class="btn btn-secondary" onclick="backFromComposition()">Назад</button></div>`;}
+}
+function toggleCompositionRoom(id){if(state.apartmentTransition)return;state.compositionExpanded=state.compositionExpanded||{};state.compositionExpanded[id]=!state.compositionExpanded[id];render();}
+async function updateCompositionValues(change){
+  if(state.apartmentTransition||state.screen!=='composition')return;
+  state.apartmentTransition=true;
+  const y=window.scrollY;
+  try{
+
+    const edit=state.compositionEdit;
+    const c=edit?edit.composition:state.form.composition;
+    const values={...c.values};change(values,c);
+    const next={...state.form,composition:{...c,values}};
+    window.inspectionComposition.model(next.composition);
+    if(edit){edit.composition=next.composition;return;}
+    if(!await saveInspectionDraft(next,'composition'))throw new Error('Не удалось сохранить изменение');
+    state.form=next;
+
+  }catch(e){alert(e.message);}finally{state.apartmentTransition=false;render();window.scrollTo(0,y);}
+}
+function setCompositionValue(field,value){return updateCompositionValues(v=>{v[field]=value;if(field==='Тип кухни'&&value==='Кухня-ниша')v['Комнат (число)']=0;});}
+function stepComposition(field,delta){return updateCompositionValues((v,c)=>{
+  const prev=window.inspectionComposition.count(v[field]);
+  const n=prev===null?(delta>0?1:0):Math.max(0,Math.min(50,prev+delta));
+  // Список типов не обрезаем автоматически; при уменьшении числа можно явно подтвердить обрезку.
+  v[field]=n;
+});}
+function findCompositionTypes(c,field){return window.inspectionComposition.model(c).rooms.flatMap(r=>r.types).find(t=>t.field===field);}
+function setCompositionType(field,index,value){return updateCompositionValues((v,c)=>{
+  const t=findCompositionTypes(c,field);if(!t||index<0||index>=t.ids.length||!Number.isInteger(index)||value&&!t.options.some(o=>o.id===value))throw new Error('Неверный тип конструкции');
+  const raw=String(v[field]??'').trim();const arr=raw?raw.split(';').map(s=>s.trim()):[];
+  while(arr.length<t.ids.length)arr.push('');arr[index]=value;v[field]=arr.join('; ');
+});}
+function trimCompositionTypes(field){if(!confirm('Убрать типы конструкций, которые не входят в выбранное количество?'))return;return updateCompositionValues((v,c)=>{const t=findCompositionTypes(c,field);if(!t)throw new Error('Нет правила конструкций');v[field]=t.ids.join('; ');});}
+
+async function backFromComposition(){if(state.compositionEdit)return cancelCompositionEdit();if(state.apartmentTransition)return;
+state.apartmentTransition=true;try{if(!await saveInspectionDraft(state.form,'newVisitRef'))throw new Error('Не удалось сохранить состав');state.screen='newVisitRef';}catch(e){alert(e.message);}finally{state.apartmentTransition=false;render();}}
+function isConstructorInspection(form){
+  return (form.divisions||[]).some(d=>d&&d.roomType);
+}
+
+async function checkCompositionBeforeStart(){
+  if(state.compositionEdit)return applyCompositionEdit();
+  if(state.apartmentTransition
+||state.isSubmitting||state.screen!=='composition'||!state.draftId)return;
+  if(_deletingPhoto||Object.keys(state.form.uploading||{}).length)return alert('Дождитесь сохранения фотографий.');
+  clearTimeout(_autoSaveTimeout);
+  state.apartmentTransition=true;
+  try{
+    const f=state.form,c=f.composition;
+    if(!window.inspectionComposition.matches(c,f))throw new Error('Состав не соответствует квартире');
+    if((f.divisions||[]).length||Object.keys(f.results||{}).length)throw new Error('Осмотр уже начат. Изменение состава подключается отдельным этапом.');
+    const {divisions}=window.inspectionComposition.buildForm(c);
+
+    const apartment=constructorApartmentFromComposition(f,c);
+
+
+    const next={...f,apartment,editedFields:constructorEditedFields(f,c),divisions,currentDivisionIndex:0,results:{},uploading:{}};
+
+    if(!await saveInspectionDraft(next,'division'))throw new Error('Не удалось сохранить сформированный осмотр');
+    state.form=next;state.screen='division';
+  }catch(e){alert(e.message);}finally{state.apartmentTransition=false;render();window.scrollTo(0,0);}
+}
+
+
+// 2.1.56: редактирование состава начатого динамического осмотра.
+const CONSTRUCTOR_LEGACY_FIELDS={roomsNum:'Комнат (число)',bathrooms:'Санузлов',wardrobe:'Гардеробная',laundry:'Прачечная',winR1:'Окон в комн. №1',winR2:'Окон в комн. №2',winR3:'Окон в комн. №3',winK:'Окон на кухне'};
+function constructorEditedFields(f,c){
+  const edited={...f.editedFields};
+  for(const [k,h] of Object.entries(CONSTRUCTOR_LEGACY_FIELDS)){
+    if(Object.prototype.hasOwnProperty.call(c.values,h))edited[k]=c.values[h];
+  }
+  return edited;
+}
+function constructorApartmentFromComposition(f,c){
+  return {...f.apartment,...constructorEditedFields(f,c),...f.apartmentLocation,apartmentId:f.apartmentId};
+}
+function constructorResultHasData(rs){
+  return !!(rs&&(rs.noIssues||(rs.selected||[]).length||String(rs.custom||'').trim()||Object.keys(rs.volumes||{}).length||(rs.commonPhotos||[]).length||(rs.photos||[]).length||Object.values(rs.photosByVariant||{}).some(a=>a&&a.length)));
+}
+function planConstructorCompositionEdit(f,divisions){
+  const before=new Map(),after=new Map();
+  for(const [list,map] of [[f.divisions,before],[divisions,after]]){
+    for(const d of list)for(const o of d.objects){
+      const key=d.key+'.'+o.key;
+      if(map.has(key))throw new Error('Повтор ключа объекта: '+key);
+      map.set(key,{div:d,obj:o});
+    }
+  }
+  for(const [key,rs] of Object.entries(f.results||{})){
+    if(!constructorResultHasData(rs)||!after.has(key))continue;
+    const a=before.get(key),b=after.get(key);
+    if(!a||a.div.roomType!==b.div.roomType||a.div.roomIndex!==b.div.roomIndex||a.obj.objectId!==b.obj.objectId||a.obj.objectIndex!==b.obj.objectIndex||a.obj.criterion!==b.obj.criterion){
+      throw new Error('Нельзя автоматически перенести заполненный объект «'+b.div.title+'. '+b.obj.label+'»: изменился критерий или идентификатор. Отмените изменение.');
+    }
+    const allowed=new Set((b.obj.variants||[]).map(v=>v.variant));
+    if([...(rs.selected||[]),...Object.keys(rs.volumes||{}),...Object.keys(rs.photosByVariant||{}).filter(v=>(rs.photosByVariant[v]||[]).length)].some(v=>!allowed.has(v))){
+      throw new Error('В изменённом объекте не найдены прежние варианты замечаний: '+b.div.title+'. '+b.obj.label);
+    }
+  }
+  return reconcileInspection(f,divisions);
+}
+async function openCompositionEdit(){
+  if(state.apartmentTransition||state.isSubmitting||state.compositionEdit||state.screen!=='division'||!state.draftId||!isConstructorInspection(state.form))return;
+  if(_deletingPhoto||state.volumeModal||Object.keys(state.form.uploading||{}).length)return alert('Завершите ввод объёма или сохранение фотографий.');
+  clearTimeout(_autoSaveTimeout);
+  state.apartmentTransition=true;
+  document.getElementById('app').innerHTML='<div class="loading">Сохраняем осмотр…</div>';
+  try{
+    const f=state.form;
+    if(!window.inspectionComposition.matches(f.composition,f))throw new Error('Состав не соответствует квартире');
+    if(!await saveInspectionDraft(f,'division'))throw new Error('Не удалось сохранить исходный осмотр');
+    state.compositionEdit={draftId:state.draftId,form:f,composition:{...f.composition,values:{...f.composition.values}}};
+    state.compositionExpanded={};state.screen='composition';
+  }catch(e){alert(e.message);}finally{state.apartmentTransition=false;render();window.scrollTo(0,0);}
+}
+function cancelCompositionEdit(){
+  if(state.apartmentTransition||!state.compositionEdit)return;
+  // Исходный черновик уже сохранён; временные значения не записывались.
+  state.compositionEdit=null;state.screen='division';render();window.scrollTo(0,0);
+}
+async function applyCompositionEdit(){
+  const edit=state.compositionEdit;
+  if(!edit||state.apartmentTransition||state.isSubmitting||state.screen!=='composition')return;
+  if(state.draftId!==edit.draftId||state.form!==edit.form)return alert('Исходный осмотр изменился. Отмените редактирование.');
+  clearTimeout(_autoSaveTimeout);state.apartmentTransition=true;
+  try{
+    const f=edit.form,c=edit.composition;
+    if(!window.inspectionComposition.matches(c,f))throw new Error('Состав не соответствует квартире');
+    const {divisions}=window.inspectionComposition.buildForm(c);
+    const plan=planConstructorCompositionEdit(f,divisions);
+    if(plan.removed.length&&!confirm('Будут исключены заполненные объекты:\n\n'+plan.removed.join('\n')+'\n\nИх замечания, объёмы и фото не войдут в осмотр. Остальные данные сохранятся. Применить?'))return;
+    const same=JSON.stringify(f.composition.values)===JSON.stringify(c.values)&&JSON.stringify(f.divisions)===JSON.stringify(divisions);
+    const next={...f,composition:c,apartment:constructorApartmentFromComposition(f,c),editedFields:constructorEditedFields(f,c),divisions,results:plan.results,currentDivisionIndex:same?f.currentDivisionIndex:0,uploading:{}};
+    document.getElementById('app').innerHTML='<div class="loading">Сохраняем изменения…</div>';
+    if(!await saveInspectionDraft(next,'division'))throw new Error('Не удалось сохранить изменения. Исходный осмотр сохранён.');
+    state.form=next;state.compositionEdit=null;state.screen='division';
+    // Исключённые фото остаются локально, но больше не входят в результаты.
+    // Не удаляем файлы на этом этапе: очистку неиспользуемых фото согласуем отдельно.
+  }catch(e){alert(e.message);}finally{state.apartmentTransition=false;render();window.scrollTo(0,0);}
 }
