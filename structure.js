@@ -194,3 +194,148 @@ window.localForm = {
   buildFormStructure: buildFormStructure,
   buildFormData: buildFormData
 };
+
+// Конструктор: модель состава, не зависит от DOM и сети.
+const COMPOSITION_COUNT_LIMIT = 50; // защитный предел для одного правила
+const compositionText = v => String(v == null ? '' : v).trim();
+const compositionOwn = (o,k) => Object.prototype.hasOwnProperty.call(o,k);
+const compositionField = (p,n) => String(p).replace(/\{n\}/g,String(n));
+function compositionCount(v, flag=false) {
+  const t=compositionText(v).toLowerCase();
+  if (!t) return null;
+  if (['да','yes','true','+','есть'].includes(t)) return 1;
+  if (['нет','no','false','-'].includes(t)) return 0;
+  if (!/^\d+$/.test(t)) return null;
+  const n=Number(t);
+  return Number.isSafeInteger(n)&&n<=(flag?1:COMPOSITION_COUNT_LIMIT)?n:null;
+}
+function compositionMatches(c, form) {
+  const a=form.apartmentLocation||{};
+  return !!c && c.schemaVersion===1 && c.houseId===form.houseId && c.apartmentId===form.apartmentId && c.kvNumber===identityNumber(form.kvNumber) && ['section','floor','numberOnFloor'].every(k=>c.location && c.location[k]===identityNumber(a[k])) && c.config && c.values && c.remarks;
+}
+function createInspectionComposition(bundle, form) {
+  const house=bundle.houses.find(h=>h.houseId===form.houseId);
+  const apt=house&&house.apartments[form.apartmentId];
+  if (!apt) throw new Error('В кэше конструктора нет выбранной квартиры. Обновите справочник.');
+  const c={schemaVersion:1,houseId:form.houseId,apartmentId:form.apartmentId,kvNumber:apt.kvNumber,location:{section:apt.section,floor:apt.floor,numberOnFloor:apt.numberOnFloor},loadedAt:bundle.loadedAt,config:bundle.config,remarks:bundle.remarks,values:{...apt.values}};
+  if (!compositionMatches(c,form)) throw new Error('Координаты в кэше конструктора не совпадают. Обновите справочник.');
+  // Учитываем изменения полей старого черновика, если обследование ещё не началось.
+  const legacy={roomsNum:'Комнат (число)',bathrooms:'Санузлов',wardrobe:'Гардеробная',laundry:'Прачечная',winR1:'Окон в комн. №1',winR2:'Окон в комн. №2',winR3:'Окон в комн. №3',winK:'Окон на кухне'};
+  Object.entries(legacy).forEach(([k,f])=>{if(compositionOwn(form.editedFields||{},k))c.values[f]=form.editedFields[k];});
+  return c;
+}
+function compositionModel(c) {
+  const values=c.values, cfg=c.config;
+  const rooms=[], top=new Map(), issues=new Set();
+  const activeRooms=cfg.rooms.filter(r=>r.active).sort((a,b)=>a.order-b.order);
+  const activeObjects=cfg.objects.filter(r=>r.active).sort((a,b)=>a.order-b.order);
+  const glazingTypes=cfg.glazingTypes.filter(r=>r.active);
+  const norm=v=>compositionText(v).toLowerCase();
+  const conditionOptions=(rules,n)=>{
+    const fields=new Map();
+    rules.forEach(r=>{if(r.conditionField){const f=compositionField(r.conditionField,n);if(!fields.has(f))fields.set(f,[]);const a=fields.get(f);if(!a.includes(r.conditionValue))a.push(r.conditionValue);}});
+    return fields;
+  };
+  const condition=(r,n)=>!r.conditionField||norm(values[compositionField(r.conditionField,n)])===norm(r.conditionValue);
+  const conditionControls=(rules,n,map)=>{
+    for(const [field,options] of conditionOptions(rules,n)){
+      map.set(field,{field,label:field,kind:'choice',options});
+      if(!options.some(v=>norm(v)===norm(values[field])))issues.add('Уточните: '+field);
+    }
+  };
+  const numberControl=(map,field,label,kind)=>{
+    const old=map.get(field);
+    if(old && old.kind!==kind)throw new Error('Несовместимые правила поля '+field);
+    map.set(field,{field,label,kind});
+    const count=compositionCount(values[field],kind==='flag');
+    if(count===null)issues.add('Уточните: '+field);
+    return count;
+  };
+  const kitchen=norm(values['Тип кухни']);
+  const studio=kitchen===norm('Кухня-ниша');
+  conditionControls(activeRooms,1,top);
+  for(const r of activeRooms){
+    if(!condition(r,1))continue;
+    const field=r.quantity;
+    const count=r.source==='Фиксированное'?compositionCount(r.quantity):numberControl(top,field,field,'count');
+    if(count===null)continue;
+    if(studio&&r.id==='zhk'&&count!==0){issues.add('Для студии число отдельных жилых комнат должно быть 0');continue;}
+    for(let n=1;n<=count;n++){
+      if(rooms.length>=200)throw new Error('Слишком много помещений. Проверьте количества.');
+      const title=r.title+((r.numbering==='Всегда'||r.numbering==='Если несколько'&&count>1)?' №'+n:'');
+      const controls=new Map(), types=[], objects=[];
+      const rules=activeObjects.filter(o=>o.roomType===r.id);
+      conditionControls(rules,n,controls);
+      for(const o of rules){
+        if(!condition(o,n))continue;
+        const field=compositionField(o.quantity,n);
+        const count=o.source==='Фиксированное'?compositionCount(o.quantity):numberControl(controls,field,o.glazingField?'Светопрозрачные конструкции':o.label,o.source==='Признак'?'flag':'count');
+        if(count===null)continue;
+        let typeInfo=null;
+        if(o.glazingField){
+          const gf=compositionField(o.glazingField,n);
+          const raw=compositionText(values[gf]);
+          const arr=raw?raw.split(';').map(s=>s.trim()):[];
+          const ids=Array.from({length:count},(_,i)=>{const a=norm(arr[i]);const t=glazingTypes.find(t=>norm(t.id)===a||norm(t.label)===a);return t?t.id:'';});
+          if(arr.length>count)issues.add(title+': лишние типы конструкций — уточните количество или приведите список к нему');
+          if(ids.some(v=>!v))issues.add(title+': выберите тип каждой конструкции');
+          typeInfo={field:gf,quantityField:o.source==='Фиксированное'?null:field,ids,extra:arr.length>count,options:glazingTypes};
+          types.push(typeInfo);
+        }
+        objects.push({rule:o,count,typeInfo});
+      }
+      rooms.push({id:r.id+'_'+n,roomType:r.id,roomIndex:n,title,controls:[...controls.values()],types,objects});
+    }
+  }
+  return {top:[...top.values()],rooms,issues:[...issues]};
+}
+window.inspectionComposition = {create:createInspectionComposition,matches:compositionMatches,model:compositionModel,count:compositionCount};
+// Динамическая форма: постоянные ключи не зависят от названий и нумерации на экране.
+function constructorRoomKey(type,n){
+  if(type==='zhk'||type==='su')return type+n;
+  if(['koridor','kuhnya','garderobnaya','prachechnaya','lodzhiya'].includes(type))return n===1?type:type+n;
+  return 'r_'+type+'_'+n;
+}
+function constructorObjectKey(type,id,n){
+  if(id==='okno')return type==='lodzhiya'&&n===1?'okno':'okno'+n;
+  if(id==='radiator')return 'radiator'+n;
+  if(n===1&&['vhodnaya_dver','steny','poly','potolki','elektro','shit','seti','ops','kanalizaciya','ventilyaciya','vodosnabzhenie','obshie'].includes(id))return id;
+  return 'o_'+id+'_'+n;
+}
+function constructorVariants(remarks,criterion){
+  if(!compositionOwn(remarks,criterion))throw new Error('В снимке правил нет критерия: '+criterion);
+  return Object.entries(remarks[criterion]).filter(([,v])=>typeof v==='string'||v&&v.showInApp!==false).map(([variant,v])=>({variant,text:typeof v==='string'?v:(v.text||''),requireVolume:typeof v==='string'?false:!!v.requireVolume,unit:typeof v==='string'?'':(v.unit||'')}));
+}
+function buildInspectionConstructorForm(c){
+  const model=compositionModel(c);
+  if(model.issues.length)throw new Error('Уточните параметры:\n'+model.issues.join('\n'));
+  if(!model.rooms.length)throw new Error('Не сформировано ни одного помещения');
+  const roomKeys=new Set(), stateKeys=new Set(), divisions=[];
+  for(const room of model.rooms){
+    const key=constructorRoomKey(room.roomType,room.roomIndex);
+    if(roomKeys.has(key)||key==='dopolnitelno')throw new Error('Повтор ключа помещения: '+key);
+    roomKeys.add(key);
+    const objects=[];
+    for(const entry of room.objects){
+      const {rule,count,typeInfo}=entry;
+      for(let n=1;n<=count;n++){
+        const objectKey=constructorObjectKey(room.roomType,rule.id,n);
+        const stateKey=key+'.'+objectKey;
+        if(stateKeys.has(stateKey))throw new Error('Повтор ключа объекта: '+stateKey);
+        stateKeys.add(stateKey);
+        if(stateKeys.size>2000)throw new Error('Слишком много объектов проверки');
+        const type=typeInfo?typeInfo.options.find(t=>t.id===typeInfo.ids[n-1]):null;
+        if(typeInfo&&!type)throw new Error('Не указан тип конструкции: '+room.title);
+        const criterion=type?type.criterion:rule.criterion;
+        const numbered=!!type||rule.numbering==='Всегда'||rule.numbering==='Если несколько'&&count>1||count>1;
+        const label=(type?type.label:rule.label)+(numbered?' №'+n:'');
+        objects.push({key:objectKey,label,criterion,objectId:rule.id,objectIndex:n,glazingTypeId:type?type.id:null,glazingTypeLabel:type?type.label:null,variants:constructorVariants(c.remarks,criterion)});
+      }
+    }
+    divisions.push({key,title:room.title,roomType:room.roomType,roomIndex:room.roomIndex,objects});
+  }
+  if(!stateKeys.size)throw new Error('Нет объектов проверки');
+  divisions.push({key:'dopolnitelno',title:'Дополнительная информация',objects:[]});
+  return {divisions};
+}
+window.inspectionComposition.buildForm=buildInspectionConstructorForm;
