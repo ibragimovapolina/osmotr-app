@@ -1,6 +1,6 @@
 // ================= НАСТРОЙКИ =================
 const API_URL = 'https://osmotr-layero-proxy-main.layero.app';
-const APP_VERSION = '2.1.55';
+const APP_VERSION = '2.1.56';
 
 // ================= СОСТОЯНИЕ =================
 const state = {
@@ -162,10 +162,7 @@ async function continueStartup() {
   }
   setTimeout(() => { maybeAutoBackupQueue().catch(() => {}); }, 5000);
   
-  // Очистка старых офлайн-осмотров при старте
-  if (window.db && window.db.clearAllOfflineVisits) {
-    window.db.clearAllOfflineVisits().catch(() => {});
-  }
+  // Не очищаем локальные данные при запуске новой версии.
 
   const draft = await checkDraftOnStart();
   state.pendingDraft = draft;
@@ -494,6 +491,7 @@ function cancelNameChange() { state.nameMode = 'first'; state.screen = 'settings
 function renderHome(app) {
   const hasDraft = !!state.pendingDraft;
   const pending = state.queueStats.pendingVisits || 0;
+  const broken = state.queueStats.brokenVisits || 0;
   const firstName = (state.user.name || '').split(' ')[0] || 'друг';
   const now = new Date();
   const dateStr = now.toLocaleDateString('ru-RU', { weekday: 'long', day: 'numeric', month: 'long' });
@@ -524,8 +522,8 @@ function renderHome(app) {
     </button>` : ''}
     
     <button class="list-row" onclick="showQueue()">
-      <div class="list-row-icon ${pending > 0 ? 'blue' : 'green'}">${pending > 0 ? iconArrowUpCircle(22) : iconCheckCircle(22)}</div>
-      <div class="list-row-content"><div class="list-row-title">Очередь отправки</div><div class="list-row-subtitle">${pending > 0 ? pending + ' ' + pluralVisits(pending) + ' ждёт отправки' : 'Всё отправлено'}</div></div>
+      <div class="list-row-icon ${pending > 0 || broken > 0 ? 'blue' : 'green'}">${pending > 0 || broken > 0 ? iconArrowUpCircle(22) : iconCheckCircle(22)}</div>
+      <div class="list-row-content"><div class="list-row-title">Очередь отправки</div><div class="list-row-subtitle">${pending > 0 || broken > 0 ? [pending > 0 ? pending + ' ' + pluralVisits(pending) + ' ждёт отправки' : '', broken > 0 ? 'Требуют проверки: ' + broken : ''].filter(Boolean).join(' · ') : 'Всё отправлено'}</div></div>
       <div class="list-row-arrow">${iconChevronRight(20)}</div>
     </button>
     
@@ -646,7 +644,7 @@ async function renderSettings(app) {
         <hr style="margin:16px 0; border:none; border-top:1px solid #f0f0f0;">
         
         <p style="font-size:13px;color:#5f6368;margin-bottom:8px;">Если осмотры долго не отправляются из очереди — нажмите сюда. Копия уйдёт в облако.</p>
-        <button class="btn btn-primary" id="queueBackupBtn" onclick="uploadQueueToDrive()" ${state.queueStats.pendingVisits === 0 ? 'disabled' : ''}>📤 Не отправляется? Нажмите сюда</button>
+        <button class="btn btn-primary" id="queueBackupBtn" onclick="uploadQueueToDrive()" ${!state.queueStats.pendingVisits && !state.queueStats.brokenVisits ? 'disabled' : ''}>📤 Не отправляется? Нажмите сюда</button>
         ${state.queueBackupMsg ? `<div class="update-info ${state.queueBackupMsg.type === 'error' ? 'error' : 'ok'}" style="margin-top:8px;">${escapeHtml(state.queueBackupMsg.text)}</div>` : ''}
         ${renderQueueBackupStatus()}
       </div>
@@ -1017,8 +1015,7 @@ function renderQueue(app) {
           ${v.status === 'identity_required'
             ? `<button class="btn btn-primary" onclick="openIdentityConfirmation('queue','${escapeAttr(v.clientId)}')">Уточнить квартиру</button>`
             : v.status === 'broken'
-            ? `<button class="btn btn-primary" onclick="recoverBrokenVisit('${escapeAttr(v.clientId)}')">✏️ Исправить</button>
-               <button class="btn btn-secondary" onclick="deleteBrokenVisit('${escapeAttr(v.clientId)}')">🗑 Удалить</button>`
+            ? `<button class="btn btn-secondary" onclick="recoverBrokenVisit('${escapeAttr(v.clientId)}')">Что делать с фото?</button>`
             : `${navigator.onLine ? `<button class="btn btn-secondary" onclick="sendVisitNow('${escapeAttr(v.clientId)}')">📤 Отправить этот</button>` : ''}
                <button class="btn btn-secondary" onclick="resetVisitAttempts('${escapeAttr(v.clientId)}')">🔄 Сбросить</button>`}
         </div>
@@ -1171,7 +1168,7 @@ async function confirmIdentitySelection() {
       if(!current||current.draftId!==id||JSON.stringify(current.form)!==JSON.stringify(p))throw new Error('Черновик изменился. Откройте его заново.');
       const draft=Object.assign({},current,{form:next});
       if(!await window.db.saveDraft(draft))throw new Error('Не удалось сохранить привязку');
-      state.identityConfirmation=null;state.pendingDraft=null;restoreDraft(draft);render();
+      state.identityConfirmation=null;state.pendingDraft=null;await restoreDraft(draft);render();
     }
   } catch(e){alert(e.message);} finally{if(state.identityConfirmation===c){c.busy=false;render();}}
 }
@@ -1188,11 +1185,11 @@ async function continueDraft() {
   if (identity.status === 'resolved') {
     const next = Object.assign({},draft,{form:identityApply(draft.form,identity)});
     if (!await window.db.saveDraft(next)) { alert('Не удалось сохранить привязку'); return; }
-    restoreDraft(next);
+    await restoreDraft(next);
   } else {
     if (navigator.onLine) { await openIdentityConfirmation('draft'); return; }
     alert('Квартиру нужно будет подтвердить при подключении к интернету. Черновик можно продолжить офлайн.');
-    restoreDraft(draft);
+    await restoreDraft(draft);
   }
   state.pendingDraft = null;
   render();
@@ -1937,7 +1934,7 @@ function renderDivision(app) {
     <div class="card">
       <div class="step-header"><div class="step-progress">${progressText}</div><h2>${escapeHtml(div.title)}</h2><p>Отметьте замечания по каждому объекту.</p></div>
       <div class="objects-list" id="objectsList">${objectsHtml || '<div class="hint">В этом разделе нет объектов.</div>'}</div>
-      <button class="btn btn-primary btn-large" onclick="onDivisionNext()">${isLast ? (isConstructorInspection(state.form)?'Сохранить черновик':'✓ Завершить и отправить') : 'Далее →'}</button>
+      <button class="btn btn-primary btn-large" onclick="onDivisionNext()">${isLast ? '✓ Завершить и отправить' : 'Далее →'}</button>
       <button class="btn btn-secondary" onclick="onDivisionBack()">
 ${isConstructorInspection(state.form)&&state.form.currentDivisionIndex===0?'← Состав квартиры':'← Назад'}
 </button>
@@ -2294,7 +2291,7 @@ function renderExtraInfo(app, div, progressText, isLast) {
           </label>
         </div>
       </div>
-      <button class="btn btn-primary btn-large" onclick="onDivisionNext()">${isLast ? (isConstructorInspection(state.form)?'Сохранить черновик':'✓ Завершить и отправить') : 'Далее →'}</button>
+      <button class="btn btn-primary btn-large" onclick="onDivisionNext()">${isLast ? '✓ Завершить и отправить' : 'Далее →'}</button>
       <button class="btn btn-secondary" onclick="onDivisionBack()">
 ${isConstructorInspection(state.form)&&state.form.currentDivisionIndex===0?'← Состав квартиры':'← Назад'}
 </button>
@@ -2496,12 +2493,13 @@ function onDivisionBack() {
 }
 // ================= ОТПРАВКА =================
 async function submitVisit() {
-  // Временная защита до подключения серверной записи конструктора.
-  if(isConstructorInspection(state.form)){
-    alert('Отправка новой формы пока не подключена. Осмотр остаётся в черновике.');
-    return goHome();
+  if (state.isSubmitting || state.apartmentTransition || state.compositionEdit || state.apartmentSelectionOriginal || _deletingPhoto) return;
+  const dynamic = isConstructorInspection(state.form);
+  if (dynamic && (!window.sync || window.sync.constructorSchema !== 1)) { alert('Обновление приложения не завершено. Черновик сохранён.'); return; }
+  if (dynamic || state.form.composition) {
+    try { validateConstructorBeforeQueue(state.form); }
+    catch (e) { alert(e.message); render(); return; }
   }
-  if (state.isSubmitting) return;
   if (!state.form.kvNumber || !state.draftId || !state.form.apartment) {
     alert('В осмотре отсутствуют данные литера, квартиры или черновика. Отправка остановлена.');
     return;
@@ -2554,6 +2552,8 @@ async function submitVisit() {
         clearTimeout(_autoSaveTimeout);
     if (!await autoSave(true)) throw new Error('Не удалось сохранить черновик');
     const clientId = state.draftId;
+    try { await validateDraftPhotosBeforeQueue(state.form, clientId); }
+    catch (e) { state.isSubmitting=false; state.screen='division'; await autoSave(); render(); alert(e.message); return; }
     const cleanResults = {};
     
     Object.keys(state.form.results).forEach(key => {
@@ -2561,6 +2561,7 @@ async function submitVisit() {
       
       const preparePhotos = (arr) => {
         return (arr || []).map(p => {
+          if (typeof p.url === "string" && /^https:\/\//i.test(p.url)) return { photoId: p.photoId, name: p.name, url: p.url };
           // Для старых фото
           if (p.remote && p.remote.url) {
             return { photoId: p.photoId, name: p.name, url: p.remote.url, remote: p.remote };
@@ -2579,7 +2580,7 @@ async function submitVisit() {
         custom: rs.custom || '',
         noIssues: rs.noIssues || false,
         volumes: rs.volumes || {},
-        commonPhotos: preparePhotos(rs.commonPhotos),
+        commonPhotos: preparePhotos((rs.commonPhotos || []).concat(rs.photos || [])),
         photosByVariant: {}
       };
       
@@ -2601,6 +2602,7 @@ async function submitVisit() {
       kvNumber: state.form.kvNumber,
       results: cleanResults,
       extraPhotos: (state.form.extraPhotos || []).map(p => {
+        if (typeof p.url === "string" && /^https:\/\//i.test(p.url)) return { photoId: p.photoId, name: p.name, url: p.url };
         if (p.remote && p.remote.url) {
           return { photoId: p.photoId, name: p.name, url: p.remote.url, remote: p.remote };
         }
@@ -2615,7 +2617,11 @@ async function submitVisit() {
       clientId: clientId
     };
     
-        const saved = await window.db.enqueueDraftVisit({
+    if (dynamic) {
+      payload.constructorSchema = 1;
+      payload.composition = JSON.parse(JSON.stringify(state.form.composition));
+    }
+    const saved = await window.db.enqueueDraftVisit({
       clientId: clientId, createdAt: new Date().toISOString(), status: 'pending',
       attempts: 0, lastError: '', hidden: false, payload: payload
     });
@@ -2697,7 +2703,7 @@ async function checkDraftOnStart() {
   return null;
 }
 
-function restoreDraft(draft) {
+async function restoreDraft(draft) {
   if (!draft || !draft.form) return;
    state.form = { houseId: draft.form.houseId || '', section: draft.form.section || '', floorNumber: draft.form.floorNumber || '', floorKvNumber: draft.form.floorKvNumber || '', kvNumber: draft.form.kvNumber || '', apartment: draft.form.apartment || null, editedFields: draft.form.editedFields || {}, divisions: draft.form.divisions || [], currentDivisionIndex: draft.form.currentDivisionIndex || 0, results: draft.form.results || {}, uploading: {}, comments: draft.form.comments || '', extraPhotos: draft.form.extraPhotos || [], sourceVisitId: draft.form.sourceVisitId || null };
   state.form.apartmentId = draft.form.apartmentId || (draft.form.apartment||{}).apartmentId || '';
@@ -2708,6 +2714,7 @@ function restoreDraft(draft) {
   state.draftId = draft.draftId || window.db.uuid();
   state.screen = draft.screen || 'newVisitKv';
   if (!state.form.apartment && state.screen === 'newVisitRef') state.screen = 'newVisitKv';
+  await refreshRestoredPhotoUrls(state.form, state.draftId);
 }
 
 // ================= УТИЛИТЫ =================
@@ -2805,7 +2812,7 @@ function renderQueueBackupStatus() {
 async function uploadQueueToDrive() {
   if (state.queueBackupBusy) return;
   if (!navigator.onLine) { state.queueBackupMsg = { type: 'error', text: 'Нет интернета. Копия уйдёт, когда появится связь.' }; render(); return; }
-  const pending = (state.queueList && state.queueList.length) ? state.queueList.filter(v => v.status !== 'synced') : await window.db.getPendingVisits();
+  const pending = (await window.db.getAllVisits()).filter(v => v.status !== 'synced');
   if (!pending.length) { state.queueBackupMsg = { type: 'error', text: 'Очередь пуста — сохранять нечего.' }; render(); return; }
   state.queueBackupBusy = true;
   state.queueBackupMsg = { type: '', text: 'Сохраняем копию в облако…' };
@@ -3002,7 +3009,7 @@ async function sendVisitNow(clientId) {
   if (!navigator.onLine) { alert('Нет интернета. Дождитесь подключения.'); return; }
   const current = await window.db.getVisit(clientId);
   if (current && current.status === 'identity_required') { await openIdentityConfirmation('queue',clientId); return; }
-  if (!current || current.status === 'syncing' || current.status === 'synced') return;
+  if (!current || ['syncing','synced','broken'].includes(current.status)) return;
   if (!confirm('Отправить этот осмотр сейчас?')) return;
   try {
     await window.db.updateVisit(clientId, { attempts: 0, lastAttemptAt: null, status: 'pending', lastError: '' });
@@ -3014,174 +3021,14 @@ async function sendVisitNow(clientId) {
   } catch (err) { alert('Ошибка отправки: ' + (err.message || err)); }
 }
 
-// Восстанавливает broken визит в черновик: подтягивает payload, чистит
-// ссылки на отсутствующие фото, помечает объекты без фото как ошибки,
-// удаляет старый broken визит и открывает форму для дозаполнения.
+// Старое разрушающее восстановление отключено до безопасной реализации.
 async function recoverBrokenVisit(clientId) {
-  if (state.isSubmitting) return;
-  if (!confirm('Открыть осмотр для исправления? Фото, которые утеряны, нужно будет переснять. Старый осмотр будет заменён новым.')) return;
-
-  const visit = await window.db.getVisit(clientId);
-  if (!visit || !visit.payload) { alert('Осмотр не найден в локальном хранилище.'); return; }
-
-  const payload = visit.payload;
-  const kv = String(payload.kvNumber || '').trim();
-  if (!kv) { alert('В осмотре нет номера квартиры — восстановить нельзя.'); return; }
-
-  // 1. Восстанавливаем справочные данные квартиры
-  let apartment = null;
-  try {
-    const ref = await window.db.getReference();
-    if (ref && ref[kv.toLowerCase()]) apartment = ref[kv.toLowerCase()];
-  } catch (e) {}
-  if (!apartment && payload.apartment) apartment = payload.apartment;
-  if (!apartment) {
-    alert('Квартира ' + kv + ' отсутствует в справочнике. Обновите справочник и попробуйте снова.');
-    return;
-  }
-
-  // 2. Восстанавливаем структуру формы
-  let divisions = [];
-  try {
-    const data = await getFormDataSmart(apartment);
-    divisions = data.divisions || [];
-  } catch (e) {
-    alert('Не удалось получить структуру формы: ' + e.message);
-    return;
-  }
-
-  // 3. Собираем photoId, которые реально есть в IDB
-  const storedPhotos = await window.db.getPhotosForVisit(clientId);
-  const presentIds = new Set(storedPhotos.map(p => p.photoId));
-
-  // 4. Восстанавливаем results с чисткой битых ссылок
-  const restoredResults = {};
-  const problemKeys = []; // stateKey, где фото стало 0 при наличии замечаний
-
-  Object.keys(payload.results || {}).forEach(stateKey => {
-    const src = payload.results[stateKey] || {};
-    const rs = {
-      selected: Array.isArray(src.selected) ? src.selected.slice() : [],
-      custom: src.custom || '',
-      noIssues: !!src.noIssues,
-      volumes: src.volumes ? JSON.parse(JSON.stringify(src.volumes)) : {},
-      commonPhotos: [],
-      photosByVariant: {},
-      error: null
-    };
-
-    const keepIfPresent = (arr) => {
-      return (arr || []).filter(p => p && p.photoId && presentIds.has(p.photoId))
-        .map(p => {
-          // Восстанавливаем объект в том формате, в котором работает форма
-          const stored = storedPhotos.find(sp => sp.photoId === p.photoId);
-          return {
-            photoId: p.photoId,
-            name: p.name || (stored && stored.fileName) || '',
-            localUrl: stored ? (stored.localUrl || '') : '',
-            remote: p.remote || (stored && stored.remote) || null
-          };
-        });
-    };
-
-    rs.commonPhotos = keepIfPresent(src.commonPhotos);
-    Object.keys(src.photosByVariant || {}).forEach(variant => {
-      const kept = keepIfPresent(src.photosByVariant[variant]);
-      if (kept.length) rs.photosByVariant[variant] = kept;
-    });
-
-    const totalPhotosLeft = rs.commonPhotos.length +
-      Object.keys(rs.photosByVariant).reduce((sum, v) => sum + rs.photosByVariant[v].length, 0);
-
-    const hasRemarks = rs.selected.length > 0 || String(rs.custom || '').trim();
-    if (hasRemarks && totalPhotosLeft === 0) {
-      rs.error = 'Фото утеряны — приложите хотя бы одно фото заново';
-      problemKeys.push(stateKey);
-    }
-
-    restoredResults[stateKey] = rs;
-  });
-
-  // 5. Восстанавливаем extraPhotos (только те, что живы)
-  const restoredExtra = (payload.extraPhotos || [])
-    .filter(p => p && p.photoId && presentIds.has(p.photoId))
-    .map(p => {
-      const stored = storedPhotos.find(sp => sp.photoId === p.photoId);
-      return {
-        photoId: p.photoId,
-        name: p.name || (stored && stored.fileName) || '',
-        localUrl: stored ? (stored.localUrl || '') : '',
-        remote: p.remote || (stored && stored.remote) || null
-      };
-    });
-
-  // 6. Переносим "живые" фото-записи на новый draftId, чтобы sync их подхватил
-  const newDraftId = window.db.uuid();
-  for (const sp of storedPhotos) {
-    await window.db.addPhoto(Object.assign({}, sp, { visitClientId: newDraftId }));
-  }
-
-  // 7. Заполняем state.form
-  state.form = {
-    kvNumber: kv,
-    apartment: Object.assign({}, apartment),
-    editedFields: {},
-    divisions: divisions,
-    currentDivisionIndex: 0,
-    results: restoredResults,
-    uploading: {},
-    comments: payload.comments || '',
-    extraPhotos: restoredExtra,
-    sourceVisitId: null
-  };
-  state.draftId = newDraftId;
-  state.screen = 'division';
-  state.isSubmitting = false;
-  state.pendingDraft = null;
-
-  // 8. Открываем первый раздел, где есть проблема
-  if (problemKeys.length > 0) {
-    const firstKey = problemKeys[0];
-    const divKey = firstKey.split('.')[0];
-    const idx = divisions.findIndex(d => d.key === divKey);
-    if (idx >= 0) state.form.currentDivisionIndex = idx;
-  }
-
-  // 9. Удаляем старый broken визит и его фото
-  try {
-    for (const sp of storedPhotos) {
-      await window.db.deletePhoto(sp.photoId);
-    }
-    await window.db.deleteVisit(clientId);
-  } catch (e) {
-    console.warn('[recoverBrokenVisit] не удалось удалить старый визит:', e);
-  }
-
-  await autoSave();
-  await refreshQueueStats();
-  render();
-  window.scrollTo(0, 0);
-}
-
-async function deleteBrokenVisit(clientId) {
-  if (!confirm('Удалить этот осмотр? Фото утеряны, отправить его уже не получится.')) return;
-  try {
-    const photos = await window.db.getPhotosForVisit(clientId);
-    for (const p of photos) {
-      if (p && p.photoId) await window.db.deletePhoto(p.photoId);
-    }
-    await window.db.deleteVisit(clientId);
-    state.queueList = await window.db.getAllVisits();
-    await refreshQueueStats();
-    render();
-  } catch (e) {
-    alert('Не удалось удалить: ' + (e.message || e));
-  }
+  alert('Восстановление осмотра временно отключено. Не удаляйте осмотр: сохранённые данные и фотографии остаются в очереди. Обратитесь к администратору.');
 }
 
 async function resetVisitAttempts(clientId) {
   const current=await window.db.getVisit(clientId);
-  if (!current || ['identity_required','syncing','synced'].includes(current.status)) return;
+  if (!current || ['identity_required','syncing','synced','broken'].includes(current.status)) return;
   await window.db.updateVisit(clientId, { attempts: 0, lastAttemptAt: null, status: 'pending', lastError: '' });
   state.queueList = await window.db.getAllVisits();
   await refreshQueueStats();
@@ -4122,4 +3969,74 @@ async function applyCompositionEdit(){
     // Исключённые фото остаются локально, но больше не входят в результаты.
     // Не удаляем файлы на этом этапе: очистку неиспользуемых фото согласуем отдельно.
   }catch(e){alert(e.message);}finally{state.apartmentTransition=false;render();window.scrollTo(0,0);}
+}
+
+// 2.1.56: проверяем весь осмотр, включая ранее пройденные разделы.
+function validateConstructorBeforeQueue(f) {
+  const c = f.composition;
+  if (!isConstructorInspection(f) || !window.inspectionComposition.matches(c,f)) throw new Error('Состав не соответствует квартире или осмотр не начат');
+  const expected = window.inspectionComposition.buildForm(c).divisions;
+  if (JSON.stringify(expected) !== JSON.stringify(f.divisions)) throw new Error('Структура не соответствует составу квартиры');
+  const validKeys = new Set();
+  const checkPhotos = arr => {
+    if (!Array.isArray(arr) || arr.some(p => !p || !(p.photoId || p.url || (p.remote && p.remote.url)))) throw new Error('Есть фото без ссылки или локального идентификатора');
+    return arr.length;
+  };
+  for (let i=0; i<expected.length; i++) {
+    const d = expected[i];
+    for (const o of d.objects) {
+      const key = d.key+'.'+o.key;
+      validKeys.add(key);
+      const rs = (f.results || {})[key];
+      const fail = msg => { f.currentDivisionIndex=i; state.screen='division'; throw new Error(d.title+'. '+o.label+': '+msg); };
+      if (!rs || !Array.isArray(rs.selected) || typeof rs.custom !== 'string' || typeof rs.noIssues !== 'boolean') fail('заполните объект');
+      const selected = new Set(rs.selected);
+      const custom = rs.custom.trim();
+      if (rs.noIssues && (selected.size || custom)) fail('нельзя одновременно указать замечание и «Замечаний нет»');
+      if (!rs.noIssues && !selected.size && !custom) fail('заполните замечание');
+      if (selected.size !== rs.selected.length) fail('повтор замечания');
+      const volumes = rs.volumes || {};
+      if (Object.keys(volumes).some(v => !selected.has(v))) fail('объём без замечания');
+      for (const v of selected) {
+        const rule = o.variants.find(x=>x.variant===v), vol=volumes[v];
+        if (!rule) fail('неизвестное замечание: '+v);
+        if (rule.requireVolume && (!vol || vol.value == null || !String(vol.value).trim())) fail('укажите объём: '+v);
+        if (vol && (/[|;]/.test(String(vol.value)) || /[|;]/.test(String(vol.unit||'')))) fail('недопустимый разделитель в объёме');
+      }
+      let count=0;
+      try {
+        count=checkPhotos(rs.commonPhotos||[])+checkPhotos(rs.photos||[]);
+        for (const [v,arr] of Object.entries(rs.photosByVariant||{})) {
+          if (!selected.has(v)) throw new Error('фото без выбранного замечания');
+          count+=checkPhotos(arr);
+        }
+      } catch(e) { fail(e.message); }
+      if (!rs.noIssues && !count) fail('приложите хотя бы одну фотографию');
+    }
+  }
+  if (Object.keys(f.results||{}).some(k=>!validKeys.has(k))) throw new Error('Есть ответы вне состава. Осмотр не отправлен.');
+  checkPhotos(f.extraPhotos||[]);
+  return true;
+}
+
+// Object URLs are only valid for the document that created them.
+async function refreshRestoredPhotoUrls(form, draftId) {
+  const all = await window.db.getPhotosForVisit(draftId);
+  const byId = new Map(all.map(p=>[p.photoId,p]));
+  for (const {photo} of inspectionPhotoReferences(form)) {
+    if (!photo) continue;
+    if (typeof photo.localUrl === 'string' && photo.localUrl.startsWith('blob:')) photo.localUrl = '';
+    const stored = byId.get(photo.photoId);
+    if (stored && stored.blob && stored.blob.size) photo.localUrl = URL.createObjectURL(stored.blob);
+    else if (!photo.localUrl && (photo.url || (photo.remote && photo.remote.url) || (stored && stored.remote && stored.remote.url))) photo.localUrl = photo.url || (photo.remote && photo.remote.url) || stored.remote.url;
+  }
+}
+async function validateDraftPhotosBeforeQueue(form, draftId) {
+  const all = await window.db.getPhotosForVisit(draftId, true);
+  for (const {photo, key} of inspectionPhotoReferences(form)) {
+    if (findSendablePhoto(photo,all)) continue;
+    const i = form.divisions.findIndex(d=>key.startsWith(d.key+'.') || key==='__extra__' && d.key==='dopolnitelno');
+    if(i>=0) form.currentDivisionIndex=i;
+    throw new Error('Фото отсутствует в локальном хранилище: '+(photo && photo.name || key)+'. Осмотр сохранён в черновике. Проверьте снимок и при необходимости переснимите.');
+  }
 }
