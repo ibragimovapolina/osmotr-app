@@ -323,17 +323,24 @@ async function getAllVisits() {
 
 async function getPendingVisits() {
   const all = await getAllVisits();
-  const pending = all.filter(v => v.status !== 'synced' && v.status !== 'broken');
+  const pending = all.filter(v => !['synced','broken','syncing'].includes(v.status));
 
   const broken = [];
   for (const v of pending) {
     if (v.status === 'identity_required') continue;
-    const ok = await _visitPhotosIntact(v);
+    let ok;
+    try { ok = await _visitPhotosIntact(v); }
+    catch (e) {
+      // A temporary storage read failure is not proof of a missing photograph.
+      console.warn('Не удалось проверить локальное хранилище:', e);
+      broken.push(v);
+      continue;
+    }
     if (!ok) {
       broken.push(v);
       await updateVisit(v.clientId, {
         status: 'broken',
-        lastError: 'Часть фото отсутствует в локальном хранилище. Переснимите и отправьте заново.',
+        lastError: 'Часть фото отсутствует в локальном хранилище. Осмотр сохранён; обратитесь к администратору.',
         brokenAt: new Date().toISOString()
       });
     }
@@ -346,42 +353,34 @@ async function getPendingVisits() {
   return pending.filter(v => !broken.some(b => b.clientId === v.clientId));
 }
 
-async function _visitPhotosIntact(visit) {
-  try {
-    const payload = visit && visit.payload;
-    if (!payload) return true;
-
-    const referencedIds = _collectReferencedPhotoIds(payload);
-    if (!referencedIds.size) return true;
-
-    const photos = await getPhotosForVisit(visit.clientId);
-    const presentIds = new Set(photos.map(p => p.photoId));
-    for (const id of referencedIds) {
-      if (!presentIds.has(id)) return false;
-    }
-    return true;
-  } catch (e) {
-    console.warn('[_visitPhotosIntact]', e);
-    return true;
+// A photograph is sendable if it has an existing remote URL, or a readable local file.
+function inspectionPhotoReferences(payload) {
+  const out=[];
+  const add=(arr,key)=>{ if(Array.isArray(arr)) for(const photo of arr) out.push({photo,key}); };
+  for(const [key,rs] of Object.entries((payload&&payload.results)||{})) {
+    add(rs.commonPhotos,key);add(rs.photos,key);
+    for(const arr of Object.values(rs.photosByVariant||{})) add(arr,key);
   }
+  add(payload&&payload.extraPhotos,'__extra__');return out;
 }
-
-function _collectReferencedPhotoIds(payload) {
-  const ids = new Set();
-  const push = (arr) => {
-    (arr || []).forEach(p => {
-      if (p && p.photoId) ids.add(p.photoId);
-    });
-  };
-  const results = (payload && payload.results) || {};
-  Object.keys(results).forEach(sk => {
-    const rs = results[sk] || {};
-    push(rs.commonPhotos);
-    const byVar = rs.photosByVariant || {};
-    Object.keys(byVar).forEach(v => push(byVar[v]));
-  });
-  push(payload.extraPhotos);
-  return ids;
+function inspectionRemoteUrl(p) {
+  const url=p&&(p.url||(p.remote&&p.remote.url));
+  return typeof url==='string' && /^https:\/\/[^\s,]+$/i.test(url) ? url : '';
+}
+function findSendablePhoto(p,photos) {
+  if(inspectionRemoteUrl(p))return true;
+  if(!p)return false;
+  const matches=photos.filter(x=>p.photoId?x.photoId===p.photoId:p.name&&x.fileName===p.name);
+  if(matches.length!==1)return false;
+  const x=matches[0];
+  return !!((x.status==='uploaded'&&x.remote&&x.remote.fileId&&inspectionRemoteUrl(x))||(x.blob&&x.blob.size>0));
+}
+async function _visitPhotosIntact(visit) {
+  if(!visit||!visit.payload)return true;
+  const refs=inspectionPhotoReferences(visit.payload);
+  if(!refs.length || refs.every(({photo})=>inspectionRemoteUrl(photo)))return true;
+  const photos=await getPhotosForVisit(visit.clientId,true);
+  return refs.every(({photo})=>findSendablePhoto(photo,photos));
 }
 
 async function getSyncedVisits() {
@@ -548,7 +547,7 @@ async function updatePhoto(photoId, patch) {
   } catch (e) { return false; }
 }
 
-async function getPhotosForVisit(visitClientId) {
+async function getPhotosForVisit(visitClientId, strict = false) {
   try {
     const db = await openDB();
     const tx = db.transaction(STORE_PHOTOS, 'readonly');
@@ -558,7 +557,11 @@ async function getPhotosForVisit(visitClientId) {
     
     for (const p of photos) {
       if (p.opfsFileName) {
-        const file = await opfsReadFile(p.opfsFileName);
+        let file;
+        try { file = await opfsReadFile(p.opfsFileName, strict); }
+        catch (e) {
+          if (!(p.blob && p.blob.size) && !(p.photoData && p.photoType) && !(p.status==='uploaded' && p.remote && p.remote.fileId && inspectionRemoteUrl(p))) throw e;
+        }
         if (file) {
           p.blob = file;
           continue;
@@ -572,7 +575,7 @@ async function getPhotosForVisit(visitClientId) {
     }
     
     return photos;
-  } catch (e) { return []; }
+  } catch (e) { if (strict) throw e; return []; }
 }
 
 async function getAllPhotos() {
@@ -871,7 +874,7 @@ async function opfsWriteFile(fileName, blob) {
   }
 }
 
-async function opfsReadFile(fileName) {
+async function opfsReadFile(fileName, strict = false) {
   try {
     if (!navigator.storage || !navigator.storage.getDirectory) return null;
     const root = await navigator.storage.getDirectory();
@@ -879,6 +882,7 @@ async function opfsReadFile(fileName) {
     return await fileHandle.getFile();
   } catch (e) {
     console.warn('[OPFS] read error:', e);
+    if (strict && e.name !== 'NotFoundError') throw e;
     return null;
   }
 }
