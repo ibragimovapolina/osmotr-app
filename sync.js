@@ -276,7 +276,7 @@ async function syncVisit(visit) {
     progress: { stage: 'photos', current: 0, total: 0 }
   })) throw new Error('Не удалось записать статус отправки');
 
-  const allPhotos = await window.db.getPhotosForVisit(visit.clientId);
+  const allPhotos = await window.db.getPhotosForVisit(visit.clientId, true);
   const photosById = new Map(allPhotos.map(p => [p.photoId, p]));
   const needed = new Map();
   const payload = JSON.parse(JSON.stringify(original));
@@ -285,7 +285,7 @@ async function syncVisit(visit) {
   payload.sourceVisitId = original.sourceVisitId || null;
 
   const urlOf = p => p && (p.url || (p.remote && p.remote.url));
-  const validUrl = url => typeof url === 'string' && /^https:\/\//i.test(url);
+  const validUrl = url => typeof url === 'string' && /^https:\/\/[^\s,]+$/i.test(url);
   function referencePhoto(p) {
     // Уже загруженные фото остаются по прежней ссылке.
     if (validUrl(urlOf(p))) return { url: urlOf(p), name: p.name || '' };
@@ -299,6 +299,7 @@ async function syncVisit(visit) {
     if (!photo || !photo.photoId) {
       throw new Error('Фото отсутствует в локальном хранилище: ' + (p.photoId || p.name || 'без ID'));
     }
+    if (!findSendablePhoto(p, allPhotos)) throw new Error('Фото отсутствует в локальном хранилище: ' + photo.photoId);
     needed.set(photo.photoId, photo);
     return { photoId: photo.photoId };
   }
@@ -312,6 +313,14 @@ async function syncVisit(visit) {
   });
   payload.extraPhotos = convert(payload.extraPhotos);
 
+  const dynamic = payload.constructorSchema != null || payload.composition != null ||
+    (Array.isArray(payload.divisions) && payload.divisions.some(d=>d && d.roomType));
+  if (dynamic) {
+    if (payload.constructorSchema !== 1 || !payload.composition) throw new Error('Нет снимка конструктора V1');
+    const check = await postApi('preflightConstructorVisitV1', payload);
+    const c = check && check.data;
+    if (!check || check.ok !== true || !c || c.ok !== true || c.readOnly !== true || c.constructorSchema !== 1 || c.clientId !== visit.clientId) throw new Error('Сервер не подтвердил готовность конструктора V1');
+  }
   const photos = [...needed.values()];
   const uploaded = new Map();
   let photosUploaded = 0;
@@ -367,12 +376,13 @@ async function syncVisit(visit) {
     progress: { stage: 'submit', current: 0, total: 0 }
   });
   notifyUI();
-  const res = await postApi('submitVisitScoped', payload);
+  const res = await postApi(dynamic ? 'submitConstructorVisitV1' : 'submitVisitScoped', payload);
   const data = res && res.data;
   if (!res || res.ok !== true || !data || data.ok !== true ||
       data.clientId !== visit.clientId || !Number.isInteger(data.row) || data.row < 2) {
     throw new Error('Сервер не подтвердил запись именно этого осмотра');
   }
+  if (dynamic && (data.constructorSchema !== 1 || data.constructorConfirmed !== true)) throw new Error('Сервер не подтвердил снимок конструктора. Фото сохранены.');
   if (!await window.db.updateVisit(visit.clientId, {
     status: 'synced', syncedAt: new Date().toISOString(),
     serverRow: data.row, progress: null, lastError: '', payload: payload
@@ -476,6 +486,7 @@ function releaseWakeLock() {
 }
 
 window.sync = {
+  constructorSchema: 1,
   syncNow,
   startAutoSync,
   stopAutoSync,
