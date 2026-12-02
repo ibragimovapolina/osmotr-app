@@ -72,47 +72,97 @@ function req(request) {
 }
 
 // ================= DRAFTS =================
+// Multiple drafts in the existing key/value store; no database reset or upgrade.
+const DRAFT_PREFIX = 'draft:';
+function draftKey(id) {
+  if (typeof id !== 'string' || !id.trim() || id.length > 200) throw new Error('Некорректный ID черновика');
+  return DRAFT_PREFIX + id;
+}
+function sameDraftApartment(a,b) {
+  a=a||{}; b=b||{};
+  if(!a.houseId || a.houseId!==b.houseId) return false;
+  const ai=a.apartmentId||(a.apartment||{}).apartmentId;
+  const bi=b.apartmentId||(b.apartment||{}).apartmentId;
+  if(ai && bi) return String(ai).toLowerCase()===String(bi).toLowerCase();
+  const ak=identityNumber(a.kvNumber), bk=identityNumber(b.kvNumber);
+  return !!ak && ak===bk;
+}
+// All draft mutations use the same transaction scope, including queue transfer.
+// A legacy record is migrated atomically under its original ID, never re-keying photos.
+async function draftTransaction(work) {
+  const db=await openDB();
+  return new Promise((resolve,reject)=>{
+    const tx=db.transaction([STORE_DRAFTS,STORE_VISITS],'readwrite');
+    const store=tx.objectStore(STORE_DRAFTS), visits=tx.objectStore(STORE_VISITS);
+    let result, failure;
+    const abort=e=>{failure=e;try{tx.abort();}catch(_){};};
+    tx.oncomplete=()=>resolve(result);
+    tx.onabort=()=>reject(failure||tx.error||new Error('Транзакция черновиков прервана'));
+    const legacy=store.get(DRAFT_KEY);
+    legacy.onsuccess=()=>{
+      try {
+        const old=legacy.result;
+        if(old===undefined)return run();
+        if(!old||!old.form||!old.draftId)throw new Error('Старый черновик без ID. Не удаляйте данные, обратитесь к администратору.');
+        const key=draftKey(old.draftId), existing=store.get(key);
+        existing.onsuccess=()=>{
+          try {
+            if(existing.result!==undefined && JSON.stringify(existing.result)!==JSON.stringify(old))throw new Error('Две версии старого черновика. Данные сохранены, требуется сверка.');
+            const queued=visits.get(old.draftId);
+            queued.onsuccess=()=>{
+              try {
+                if(queued.result)throw new Error('Старый черновик уже есть в очереди. Требуется сверка, данные не удалены.');
+                if(existing.result===undefined)store.add(old,key);
+                store.delete(DRAFT_KEY);run();
+              }catch(e){abort(e);}
+            };
+          }catch(e){abort(e);}
+        };
+      }catch(e){abort(e);}
+    };
+    function run(){
+      const rows=store.getAll();
+      rows.onsuccess=()=>{
+        try {
+          const all=rows.result;
+          if(all.some(d=>!d||!d.form||!d.draftId))throw new Error('Некорректная запись черновика. Данные сохранены.');
+          work(store,visits,all,v=>{result=v;},abort);
+        }catch(e){abort(e);}
+      };
+    }
+  });
+}
+async function listDrafts() {
+  return draftTransaction((s,v,all,done)=>done(all.filter(d=>!d.discardedAt).sort((a,b)=>String(b.savedAt||'').localeCompare(String(a.savedAt||'')))));
+}
+async function loadDraft(id) {
+  draftKey(id);
+  return draftTransaction((s,v,all,done)=>done(all.find(d=>d.draftId===id&&!d.discardedAt)||null));
+}
 async function saveDraft(data) {
   try {
-    const db = await openDB();
-    const tx = db.transaction(STORE_DRAFTS, 'readwrite');
-    tx.objectStore(STORE_DRAFTS).put(data, DRAFT_KEY);
-    return new Promise((resolve) => {
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => resolve(false);
+    // Capture data before the first await: subsequent UI edits cannot change this write.
+    const d=JSON.parse(JSON.stringify(data));
+    const key=draftKey(d.draftId);
+    if(!d.form||!d.form.houseId||!identityNumber(d.form.kvNumber)||d.discardedAt)return false;
+    return await draftTransaction((s,v,all,done,abort)=>{
+      if(all.some(x=>x.draftId===d.draftId&&x.discardedAt)||all.some(x=>x.draftId!==d.draftId&&!x.discardedAt&&sameDraftApartment(x.form,d.form)))return done(false);
+      const q=v.get(d.draftId);
+      q.onsuccess=()=>{try{if(q.result)return done(false);s.put(d,key);done(true);}catch(e){abort(e);}};
     });
-  } catch (e) { console.warn('saveDraft:', e); return false; }
+  }catch(e){console.warn('saveDraft:',e);return false;}
 }
-
-async function loadDraft(strict = false) {
-  try {
-    const db = await openDB();
-    const tx = db.transaction(STORE_DRAFTS, 'readonly');
-    const r = tx.objectStore(STORE_DRAFTS).get(DRAFT_KEY);
-    return await req(r);
-  } catch (e) {
-    console.warn('loadDraft:', e);
-    if (strict) throw e;
-    return null;
-  }
+async function clearDraft(id) {
+  // Deliberate soft deletion. Keep photos and the record for administrator recovery;
+  // a late autosave cannot resurrect the discarded draft.
+  const key=draftKey(id);
+  return draftTransaction((s,v,all,done)=>{
+    const d=all.find(x=>x.draftId===id&&!x.discardedAt);
+    if(!d)return done(false);
+    s.put({...d,discardedAt:new Date().toISOString()},key);done(true);
+  });
 }
-
-async function clearDraft() {
-  try {
-    const db = await openDB();
-    const tx = db.transaction(STORE_DRAFTS, 'readwrite');
-    tx.objectStore(STORE_DRAFTS).delete(DRAFT_KEY);
-    return new Promise((resolve) => {
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => resolve(false);
-    });
-  } catch (e) { console.warn('clearDraft:', e); return false; }
-}
-
-async function hasDraft() {
-  const d = await loadDraft();
-  return !!d;
-}
+async function hasDraft(){return (await listDrafts()).length>0;}
 
 // ================= META =================
 async function getMeta(key) {
@@ -267,34 +317,18 @@ async function addVisit(visit) {
   } catch (e) { console.warn('addVisit:', e); return false; }
 }
 
-    async function enqueueDraftVisit(visit) {
-  if (!visit || !visit.clientId) return false;
+async function enqueueDraftVisit(visit) {
+  if(!visit||!visit.clientId)return false;
   try {
-    const db = await openDB();
-    return await new Promise(resolve => {
-      const tx = db.transaction([STORE_DRAFTS, STORE_VISITS], 'readwrite');
-      tx.oncomplete = () => resolve(true);
-      tx.onabort = () => resolve(false);
-      const drafts = tx.objectStore(STORE_DRAFTS);
-      const read = drafts.get(DRAFT_KEY);
-      read.onsuccess = () => {
-        try {
-          const draft = read.result;
-          if (!draft || draft.draftId !== visit.clientId) {
-            tx.abort();
-            return;
-          }
-          tx.objectStore(STORE_VISITS).add(visit);
-          drafts.delete(DRAFT_KEY);
-        } catch (e) { tx.abort(); }
-      };
+    const item=JSON.parse(JSON.stringify(visit)), key=draftKey(item.clientId);
+    return await draftTransaction((s,v,all,done)=>{
+      const d=all.find(x=>x.draftId===item.clientId&&!x.discardedAt);
+      if(!d||!sameDraftApartment(d.form,item.payload))return done(false);
+      v.add(item);s.delete(key);done(true);
     });
-  } catch (e) {
-    console.warn('enqueueDraftVisit:', e);
-    return false;
-  }
+  }catch(e){console.warn('enqueueDraftVisit:',e);return false;}
 }
-    
+
 async function getVisit(clientId) {
   try {
     const db = await openDB();
@@ -903,7 +937,7 @@ async function opfsDeleteFile(fileName) {
 window.db = {
   opfsWriteFile, opfsReadFile, opfsDeleteFile,
   saveDraft, saveOfflineVisit, getOfflineVisitsByKv, getAllOfflineVisits, getAllOfflineVisitsInfo,
-  clearAllOfflineVisits, loadDraft, clearDraft, hasDraft,
+  clearAllOfflineVisits, loadDraft, clearDraft, hasDraft, listDrafts, sameDraftApartment,
   getMeta, setMeta,
   getReference, setReference, resolveCachedIdentity, findVisitsByApartmentId,
   getRemarks, setRemarks,
