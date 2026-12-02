@@ -1,6 +1,6 @@
 // ================= НАСТРОЙКИ =================
 const API_URL = 'https://osmotr-layero-proxy-main.layero.app';
-const APP_VERSION = '2.1.56';
+const APP_VERSION = '2.1.57';
 
 // ================= СОСТОЯНИЕ =================
 const state = {
@@ -20,7 +20,8 @@ const state = {
     sourceVisitId: null
   },
   submitResult: null,
-  pendingDraft: null,
+  drafts: [],
+  draftNavigation: false,
    queueStats: { pendingVisits: 0, brokenVisits: 0, pendingPhotos: 0, totalVisits: 0, syncedVisits: 0, lastQueueBackupAt: null },
   queueList: [],
   draftId: null,
@@ -164,8 +165,7 @@ async function continueStartup() {
   
   // Не очищаем локальные данные при запуске новой версии.
 
-  const draft = await checkDraftOnStart();
-  state.pendingDraft = draft;
+  try{await refreshDraftList();}catch(e){state.screen='error';state.errorMessage='Не удалось открыть черновики: '+e.message;render();return;}
   state.screen = 'home';
   await refreshQueueStats();
   render();
@@ -258,6 +258,7 @@ function render() {
   }
   if (state.screen === 'name')        return renderNameInput(app);
   if (state.screen === 'home')        return renderHome(app);
+  if (state.screen === 'drafts')      return renderDraftList(app);
   if (state.screen === 'newVisitHouse') return renderNewVisitHouse(app);
   if (state.screen === 'newVisitKv')  return renderNewVisitKv(app);
   if (state.screen === 'newVisitRef') return renderNewVisitRef(app);
@@ -489,7 +490,7 @@ function cancelNameChange() { state.nameMode = 'first'; state.screen = 'settings
 
 // ================= ГЛАВНЫЙ ЭКРАН =================
 function renderHome(app) {
-  const hasDraft = !!state.pendingDraft;
+  const draftCount = state.drafts.length;
   const pending = state.queueStats.pendingVisits || 0;
   const broken = state.queueStats.brokenVisits || 0;
   const firstName = (state.user.name || '').split(' ')[0] || 'друг';
@@ -514,10 +515,10 @@ function renderHome(app) {
       
     </div>
 
-    ${hasDraft ? `
-    <button class="list-row" onclick="continueDraft()">
+    ${draftCount ? `
+    <button class="list-row" onclick="showDrafts()">
       <div class="list-row-icon yellow">${iconPencil(22)}</div>
-      <div class="list-row-content"><div class="list-row-title">Продолжить черновик</div><div class="list-row-subtitle">Квартира ${escapeHtml(state.pendingDraft.form.kvNumber || '—')}</div></div>
+      <div class="list-row-content"><div class="list-row-title">Черновики</div><div class="list-row-subtitle">Незавершённых осмотров: ${draftCount}</div></div>
       <div class="list-row-arrow">${iconChevronRight(20)}</div>
     </button>` : ''}
     
@@ -566,6 +567,7 @@ async function syncAllNow() {
 }
 
 async function showQueue() {
+  if(state.draftNavigation)return;
   if (!window.db || !window.db.getAllVisits) return;
     state.queueList = await window.db.getAllVisits();
   await loadVisitHouseNames();
@@ -576,6 +578,7 @@ async function showQueue() {
 
 // ================= НАСТРОЙКИ =================
 async function showSettings() {
+  if(state.draftNavigation)return;
   state.settingsMessage = null;
   state.screen = 'settings';
   await refreshQueueStats();
@@ -757,6 +760,7 @@ async function exportVisitsCsvFromSettings() {
 
 // ================= МОИ ОСМОТРЫ =================
 async function showVisits() {
+  if(state.draftNavigation)return;
   if (!window.db || !window.db.getVisibleVisits) return;
     state.visitsList = await window.db.getVisibleVisits();
   await loadVisitHouseNames();
@@ -1090,7 +1094,7 @@ async function showDiagnostics() {
 
 async function openIdentityConfirmation(kind, clientId) {
   if (!navigator.onLine) { alert('Для подтверждения нужен интернет. Данные сохранены.'); return; }
-  const record = kind==='draft' ? await window.db.loadDraft(true) : await window.db.getVisit(clientId);
+  const record = kind==='draft' ? await window.db.loadDraft(clientId) : await window.db.getVisit(clientId);
   if (!record || (kind==='queue' && record.status!=='identity_required')) { alert('Осмотр изменился. Обновите список.'); return; }
   const p = kind==='draft' ? record.form : record.payload;
   if (!p) return;
@@ -1138,7 +1142,7 @@ async function loadIdentityChoices() {
 async function cancelIdentityConfirmation() {
   const c=state.identityConfirmation;if(!c||c.busy)return;
   state.identityConfirmation=null;
-  if(c.kind==='queue') await showQueue(); else {state.screen='home';render();}
+  if(c.kind==='queue') await showQueue(); else {await showDrafts();}
 }
 async function confirmIdentitySelection() {
   const c=state.identityConfirmation;if(!c||c.busy||!c.ref)return;
@@ -1164,65 +1168,62 @@ async function confirmIdentitySelection() {
       if(!await window.db.updateVisit(id,{payload:next,status:'pending',attempts:0,lastAttemptAt:null,lastError:'',progress:null}))throw new Error('Не удалось сохранить привязку');
       state.identityConfirmation=null;await showQueue();window.sync.syncNow().catch(()=>{});
     } else {
-      const current=await window.db.loadDraft(true);
+      const current=await window.db.loadDraft(id);
       if(!current||current.draftId!==id||JSON.stringify(current.form)!==JSON.stringify(p))throw new Error('Черновик изменился. Откройте его заново.');
       const draft=Object.assign({},current,{form:next});
-      if(!await window.db.saveDraft(draft))throw new Error('Не удалось сохранить привязку');
-      state.identityConfirmation=null;state.pendingDraft=null;await restoreDraft(draft);render();
+      if(!await window.db.saveDraft(draft))throw new Error('Не удалось сохранить привязку: возможно, для квартиры уже есть черновик.');
+      state.identityConfirmation=null;await restoreDraft(draft);render();
     }
   } catch(e){alert(e.message);} finally{if(state.identityConfirmation===c){c.busy=false;render();}}
 }
 
-async function continueDraft() {
-  if (!state.pendingDraft) return;
-  const draft = state.pendingDraft;
-  let identity = await window.db.resolveCachedIdentity(draft.form);
-  if (navigator.onLine && draft.draftId) {
-    try { identity = await fetchVisitIdentity(draft.form,draft.draftId); }
-    catch(e) { console.warn('Проверка квартиры:', e.message); }
-  }
-  if (state.pendingDraft !== draft || state.screen !== 'home') return;
-  if (identity.status === 'resolved') {
-    const next = Object.assign({},draft,{form:identityApply(draft.form,identity)});
-    if (!await window.db.saveDraft(next)) { alert('Не удалось сохранить привязку'); return; }
-    await restoreDraft(next);
-  } else {
-    if (navigator.onLine) { await openIdentityConfirmation('draft'); return; }
-    alert('Квартиру нужно будет подтвердить при подключении к интернету. Черновик можно продолжить офлайн.');
-    await restoreDraft(draft);
-  }
-  state.pendingDraft = null;
-  render();
-  window.scrollTo(0, 0);
+async function refreshDraftList(){
+  state.drafts=await window.db.listDrafts();
+  return state.drafts;
 }
-
-async function discardDraft() {
-  if (!confirm('Удалить черновик?')) return;
-  if (state.draftId) {
-    try {
-      const photos = await window.db.getPhotosForVisit(state.draftId);
-      for (const p of photos) await window.db.deletePhoto(p.photoId);
-    } catch (e) {}
-  }
-  if (window.db && window.db.clearDraft) await window.db.clearDraft();
-  state.pendingDraft = null;
-  state.draftId = null;
-  render();
+async function showDrafts(){
+  if(state.draftNavigation||state.apartmentTransition||state.isSubmitting||!['home','drafts','identityConfirm'].includes(state.screen))return;
+  state.draftNavigation=true;
+  try{await refreshDraftList();await loadVisitHouseNames();state.screen='drafts';render();window.scrollTo(0,0);}catch(e){alert('Не удалось открыть черновики: '+e.message);}finally{state.draftNavigation=false;}
+}
+function renderDraftList(app){
+  const list=state.drafts||[];
+  app.innerHTML=`<div class="card"><div class="step-header"><h2>Черновики</h2><p>Незавершённых осмотров: ${list.length}</p></div>
+  ${list.map(d=>{const f=d.form, loc=f.apartmentLocation||f.apartment||{},div=(f.divisions||[])[f.currentDivisionIndex||0], id=escapeHtml(d.draftId);
+    return `<div class="visit-card" style="margin-bottom:12px"><div class="visit-card-title"><strong>Квартира №${escapeHtml(f.kvNumber)}</strong></div><p>${escapeHtml((state.visitHouseNames||{})[f.houseId]||f.houseId)} · Секция ${escapeHtml(loc.section||f.section||'—')} · Этаж ${escapeHtml(loc.floor||f.floorNumber||'—')}</p><p class="hint">${escapeHtml(div?(div.displayTitle||div.title):d.screen==='composition'?'Состав квартиры':'Справочные данные')} · Фото: ${inspectionPhotoIds(f).size}<br>Сохранён: ${escapeHtml(d.savedAt?new Date(d.savedAt).toLocaleString('ru-RU'):'—')}</p><button class="btn btn-primary" data-draft-id="${id}" onclick="continueDraft(this.dataset.draftId)">Продолжить осмотр</button><button class="btn btn-secondary" data-draft-id="${id}" onclick="discardDraft(this.dataset.draftId)">Удалить черновик</button></div>`;
+  }).join('')||'<p class="hint">Нет незавершённых осмотров.</p>'}
+  <button class="btn btn-primary" onclick="startNewVisit()">Новый осмотр</button><button class="btn btn-secondary" onclick="goHome()">← На главную</button></div>`;
+}
+async function continueDraft(id) {
+  if(state.draftNavigation||state.apartmentTransition||state.isSubmitting||!['home','drafts','newVisitKv'].includes(state.screen))return;
+  state.draftNavigation=true;
+  try {
+    const draft=await window.db.loadDraft(id);
+    if(!draft)throw new Error('Черновик больше не существует. Обновите список.');
+    let identity=await window.db.resolveCachedIdentity(draft.form);
+    if(navigator.onLine){try{identity=await fetchVisitIdentity(draft.form,id);}catch(e){console.warn('Проверка квартиры:',e.message);}}
+    if(identity.status==='resolved'){
+      const next={...draft,form:identityApply(draft.form,identity)};
+      if(!await window.db.saveDraft(next))throw new Error('Не удалось сохранить привязку');
+      await restoreDraft(next);
+    }else if(navigator.onLine){await openIdentityConfirmation('draft',id);return;}
+    else{alert('Квартиру нужно будет подтвердить при подключении к интернету. Черновик можно продолжить офлайн.');await restoreDraft(draft);}
+    render();window.scrollTo(0,0);
+  }catch(e){alert(e.message);}finally{state.draftNavigation=false;}
+}
+async function discardDraft(id){
+  if(state.draftNavigation||state.screen!=='drafts')return;
+  if(!confirm('Удалить этот черновик из списка? Другие осмотры не изменятся.'))return;
+  state.draftNavigation=true;
+  try{if(!await window.db.clearDraft(id))throw new Error('Черновик уже изменился');await refreshDraftList();render();}catch(e){alert(e.message);}finally{state.draftNavigation=false;}
 }
 
 // ================= ШАГ 1 =================
 async function startNewVisit() {
-  if (state.startingNewVisit || state.isSubmitting) return;
-  state.startingNewVisit = true;
+  if (state.startingNewVisit || state.draftNavigation || state.isSubmitting || !['home','drafts','saved'].includes(state.screen)) return;
+  state.startingNewVisit = true;state.draftNavigation=true;
   try {
-    const draft = await window.db.loadDraft(true);
-    if (draft) {
-      state.pendingDraft = draft;
-      state.screen = 'home';
-      render();
-      alert('Есть незавершённый осмотр. Сначала продолжите черновик.');
-      return;
-    }
+    await refreshDraftList();
     clearTimeout(_autoSaveTimeout);
     state.form = {
       houseId: '', section: '', kvNumber: '', floorNumber: '',
@@ -1231,7 +1232,7 @@ async function startNewVisit() {
       extraPhotos: [], sourceVisitId: null
     };
     state.draftId = null;
-    state.pendingDraft = null;
+    state.apartmentSelectionOriginal=null;state.compositionEdit=null;state.photoLightbox=null;state.identityConfirmation=null;
     state.submitResult = null;
     state.kvWarning = null;
     state.volumeModal = null;
@@ -1242,7 +1243,7 @@ async function startNewVisit() {
   } catch (err) {
     alert('Не удалось проверить черновик: ' + err.message);
   } finally {
-    state.startingNewVisit = false;
+    state.startingNewVisit = false;state.draftNavigation=false;
   }
 }
 
@@ -1643,7 +1644,7 @@ async function backgroundDownloadPhotos(payload, kv) {
   }
 }
 async function onKvNext() {
-  if (state.apartmentTransition || state.screen !== 'newVisitKv' ||
+  if (state.draftNavigation || state.apartmentTransition || state.screen !== 'newVisitKv' ||
       !state.form.apartment || !state.form.houseId) return;
   if (state.kvInputMode === 'floor' && !state.form.section) return;
   if (state.form.section &&
@@ -1651,6 +1652,7 @@ async function onKvNext() {
 
   const candidate = state.form;
   const previousId = state.draftId;
+  let resumeId=null;
   state.apartmentTransition = true;
   document.getElementById('app').innerHTML = '<div class="loading">Проверяем квартиру…</div>';
   try {
@@ -1662,6 +1664,13 @@ async function onKvNext() {
     const original = state.apartmentSelectionOriginal;
     const selected = identityCandidate(ref,candidate.houseId,{kvNumber:kv});
     if (selected.status !== 'resolved') throw new Error('Обновите справочник: '+selected.reason);
+    const target={houseId:candidate.houseId,kvNumber:kv,apartmentId:selected.apartmentId};
+    const duplicate=(await window.db.listDrafts()).find(d=>d.draftId!==previousId&&window.db.sameDraftApartment(d.form,target));
+    if(duplicate){
+      if(original)throw new Error('Для выбранной квартиры уже есть черновик. Завершите изменение квартиры и откройте его из списка.');
+      if(confirm('Для этой квартиры уже есть черновик. Продолжить его?'))resumeId=duplicate.draftId;
+      return;
+    }
     const oldId = original && (original.form.apartmentId || (original.form.apartment||{}).apartmentId);
     const same = original && original.form.houseId === candidate.houseId &&
       (oldId ? oldId === selected.apartmentId : original.form.kvNumber === kv);
@@ -1686,6 +1695,7 @@ async function onKvNext() {
   } finally {
     state.apartmentTransition = false;
     render();
+    if(resumeId)await continueDraft(resumeId);
   }
 }
 // ================= ШАГ 2 =================
@@ -1714,7 +1724,7 @@ function renderNewVisitRef(app) {
       ${showWinR3 ? `<div class="field-group"><label class="field-label">Окон в ЖК №3</label><input class="field-input" type="text" inputmode="numeric" value="${escapeHtml(val('winR3', apt.winR3))}" oninput="onRefEdit('winR3', this.value)"></div>` : ''}
       <div class="field-group"><label class="field-label">Окон на кухне</label><input class="field-input" type="text" inputmode="numeric" value="${escapeHtml(val('winK', apt.winK))}" oninput="onRefEdit('winK', this.value)"></div>
       <button class="btn btn-primary btn-large" onclick="onRefNext()">Далее →</button>
-      <button class="btn btn-secondary" onclick="backToKv()">← Назад</button>
+      <button class="btn btn-secondary" onclick="backToKv()">← Назад</button><button class="btn btn-secondary" onclick="goHome()">Сохранить черновик и выйти</button>
     </div>
   `;
 }
@@ -1890,6 +1900,8 @@ async function backToKv() {
 
 async function goHome() {
 
+  if(state.draftNavigation)return;
+  if(state.volumeModal){alert('Завершите ввод объёма.');return;}
   if(state.compositionEdit)return cancelCompositionEdit();
   if (state.apartmentTransition || state.isSubmitting || _deletingPhoto ||
       Object.keys(state.form.uploading || {}).length) {
@@ -1902,20 +1914,15 @@ async function goHome() {
     cancelApartmentSelection();
     return;
   }
-  if (['newVisitRef', 'composition', 'division'].includes(state.screen) && state.draftId) {
-    if (!await autoSave()) {
-      alert('Не удалось сохранить черновик.');
-      return;
-    }
-  }
+  state.draftNavigation=true;
   try {
-    state.pendingDraft = await window.db.loadDraft(true);
-    state.screen = 'home';
-    await refreshQueueStats();
-    render();
-  } catch (err) {
-    alert('Не удалось прочитать черновик: ' + err.message);
-  }
+    document.getElementById('app').innerHTML='<div class="loading">Сохраняем данные…</div>';
+    if(['newVisitRef','composition','division'].includes(state.screen)&&state.draftId&&!await autoSave())throw new Error('Не удалось сохранить черновик.');
+    await refreshDraftList();
+    state.draftId=null;state.volumeModal=null;state.photoLightbox=null;
+    state.screen='home';
+    await refreshQueueStats();render();
+  }catch(e){alert(e.message);render();}finally{state.draftNavigation=false;}
 }
 
 // ================= РАЗДЕЛ =================
@@ -1932,7 +1939,7 @@ function renderDivision(app) {
   const objectsHtml = div.objects.map(obj => renderObjectCard(div.key, obj)).join('');
   app.innerHTML = `
     <div class="card">
-      <div class="step-header"><div class="step-progress">${progressText}</div><h2>${escapeHtml(div.title)}</h2><p>Отметьте замечания по каждому объекту.</p></div>
+      <div class="step-header"><div class="step-progress">${progressText}</div><h2>${escapeHtml(div.displayTitle||div.title)}</h2>${div.projectTitle?`<p>По проекту: ${escapeHtml(div.projectTitle)}${div.projectArea?` · ${escapeHtml(String(div.projectArea).replace('.',','))} м²`:``}</p>`:``}<p>Отметьте замечания по каждому объекту.</p></div>
       <div class="objects-list" id="objectsList">${objectsHtml || '<div class="hint">В этом разделе нет объектов.</div>'}</div>
       <button class="btn btn-primary btn-large" onclick="onDivisionNext()">${isLast ? '✓ Завершить и отправить' : 'Далее →'}</button>
       <button class="btn btn-secondary" onclick="onDivisionBack()">
@@ -1941,7 +1948,7 @@ ${isConstructorInspection(state.form)&&state.form.currentDivisionIndex===0?'← 
 
       ${isConstructorInspection(state.form)?'<button class="btn btn-secondary" onclick="openCompositionEdit()">Изменить состав квартиры</button>':''}
       
-${isConstructorInspection(state.form)?'<button class="btn btn-secondary" onclick="goHome()">Сохранить черновик и выйти</button>':''}
+<button class="btn btn-secondary" onclick="goHome()">Сохранить черновик и выйти</button>
 
 
     </div>
@@ -2044,7 +2051,7 @@ function renderObjectCard(divKey, obj) {
 
   return `
     <div class="object-card" data-state-key="${escapeAttr(stateKey)}">
-      <div class="object-title">${escapeHtml(obj.label)}</div>
+      <div class="object-title">${escapeHtml(obj.label)}</div>${Object.prototype.hasOwnProperty.call(obj,'glazingMark')?`<div class="hint">Марка: ${escapeHtml(obj.glazingMark||'не указана')}</div>`:``}
       ${commonSection}
       <div class="chips-row">${noIssuesHtml}</div>
       <div class="chips-with-photos">${variantsHtml}</div>
@@ -2189,7 +2196,7 @@ async function onPhotoSelected2(event, stateKey, variantKey) {
       
       state.form.results[stateKey] = rs;
       updateObjectCard(stateKey);
-      autoSave();
+      if(!await autoSave())throw new Error('Фото записано, но черновик не сохранён. Не закрывайте осмотр, повторите сохранение.');
     } catch (err) { 
       console.error('Ошибка сохранения фото:', err); 
       alert('Не удалось сохранить фото: ' + (err.message || err)); 
@@ -2199,23 +2206,16 @@ async function onPhotoSelected2(event, stateKey, variantKey) {
   updateObjectCard(stateKey);
 }
 
-function removePhotoFromSection(stateKey, variantKey, index) {
-  if (_deletingPhoto) return;
-  _deletingPhoto = true;
-  setTimeout(() => { _deletingPhoto = false; }, 500);
-  const rs = state.form.results[stateKey];
-  if (!rs) return;
-  if (!confirm('Удалить это фото?')) return;
-  const isCommon = variantKey === '__common__';
-  const arr = isCommon ? (rs.commonPhotos || []) : ((rs.photosByVariant && rs.photosByVariant[variantKey]) || []);
-  const photo = arr[index];
-  if (photo && photo.photoId && window.db && window.db.deletePhoto) window.db.deletePhoto(photo.photoId).catch(() => {});
-  arr.splice(index, 1);
-  if (isCommon) rs.commonPhotos = arr;
-  else rs.photosByVariant[variantKey] = arr;
-  state.form.results[stateKey] = rs;
-  updateObjectCard(stateKey);
-  autoSave();
+async function removePhotoFromSection(stateKey, variantKey, index) {
+  if(_deletingPhoto||state.draftNavigation||state.apartmentTransition||state.isSubmitting||Object.keys(state.form.uploading||{}).length)return;
+  const rs=state.form.results[stateKey];if(!rs)return;
+  const arr=variantKey==='__common__'?(rs.commonPhotos||[]):((rs.photosByVariant||{})[variantKey]||[]);
+  if(!arr[index]||!confirm('Удалить это фото?'))return;
+  _deletingPhoto=true;
+  const id=state.draftId, photo=arr[index];
+  try{arr.splice(index,1);if(!await autoSave()){arr.splice(index,0,photo);throw new Error('Не удалось сохранить изменение. Фото не удалено.');}
+    if(photo.photoId&&!inspectionPhotoIds(state.form).has(photo.photoId)){const stored=await window.db.getPhoto(photo.photoId);if(stored&&stored.visitClientId===id)await window.db.deletePhoto(photo.photoId);}
+  }catch(e){alert(e.message);}finally{_deletingPhoto=false;updateObjectCard(stateKey);}
 }
 
 function compressImageToBlob(file) {
@@ -2298,7 +2298,7 @@ ${isConstructorInspection(state.form)&&state.form.currentDivisionIndex===0?'← 
 
       ${isConstructorInspection(state.form)?'<button class="btn btn-secondary" onclick="openCompositionEdit()">Изменить состав квартиры</button>':''}
       
-${isConstructorInspection(state.form)?'<button class="btn btn-secondary" onclick="goHome()">Сохранить черновик и выйти</button>':''}
+<button class="btn btn-secondary" onclick="goHome()">Сохранить черновик и выйти</button>
 
 
     </div>
@@ -2365,7 +2365,7 @@ async function onExtraPhotoSelected(event) {
       state.form.extraPhotos.push({ photoId: photoId, localUrl: localUrl, name: fileName });
       
       render();
-      autoSave();
+      if(!await autoSave())throw new Error('Фото записано, но черновик не сохранён. Не закрывайте осмотр, повторите сохранение.');
     } catch (err) {
       console.error('Ошибка сохранения доп. фото:', err);
       alert('Не удалось сохранить фото: ' + (err.message || err));
@@ -2376,14 +2376,13 @@ async function onExtraPhotoSelected(event) {
   render();
 }
 
-function removeExtraPhoto(index) {
-  if (!state.form.extraPhotos) return;
-  if (!confirm('Удалить это фото?')) return;
-  const photo = state.form.extraPhotos[index];
-  if (photo && photo.photoId && window.db && window.db.deletePhoto) window.db.deletePhoto(photo.photoId).catch(() => {});
-  state.form.extraPhotos.splice(index, 1);
-  render();
-  autoSave();
+async function removeExtraPhoto(index){
+  if(_deletingPhoto||state.draftNavigation||state.apartmentTransition||state.isSubmitting||Object.keys(state.form.uploading||{}).length)return;
+  const arr=state.form.extraPhotos;if(!arr||!arr[index]||!confirm('Удалить это фото?'))return;
+  _deletingPhoto=true;const id=state.draftId,photo=arr[index];
+  try{arr.splice(index,1);if(!await autoSave()){arr.splice(index,0,photo);throw new Error('Не удалось сохранить изменение. Фото не удалено.');}
+    if(photo.photoId&&!inspectionPhotoIds(state.form).has(photo.photoId)){const stored=await window.db.getPhoto(photo.photoId);if(stored&&stored.visitClientId===id)await window.db.deletePhoto(photo.photoId);}
+  }catch(e){alert(e.message);}finally{_deletingPhoto=false;render();}
 }
 
 // ================= НАВИГАЦИЯ =================
@@ -2626,7 +2625,7 @@ async function submitVisit() {
       attempts: 0, lastError: '', hidden: false, payload: payload
     });
     if (!saved) throw new Error('Не удалось записать осмотр в очередь. Черновик сохранён.');
-    state.pendingDraft = null;
+    await refreshDraftList().catch(e=>console.warn(e));
     await refreshQueueStats();
     if (navigator.onLine && window.sync && window.sync.syncNow) window.sync.syncNow().catch(() => {});
     state.screen = 'saved';
@@ -2694,15 +2693,6 @@ function debouncedAutoSave() {
   _autoSaveTimeout = setTimeout(autoSave, 800);
 }
 
-async function checkDraftOnStart() {
-  if (!window.db || !window.db.loadDraft) return null;
-  try {
-    const draft = await window.db.loadDraft();
-    if (draft && draft.form && draft.form.kvNumber) { if (draft.draftId) state.draftId = draft.draftId; return draft; }
-  } catch (err) { console.warn('checkDraftOnStart:', err); }
-  return null;
-}
-
 async function restoreDraft(draft) {
   if (!draft || !draft.form) return;
    state.form = { houseId: draft.form.houseId || '', section: draft.form.section || '', floorNumber: draft.form.floorNumber || '', floorKvNumber: draft.form.floorKvNumber || '', kvNumber: draft.form.kvNumber || '', apartment: draft.form.apartment || null, editedFields: draft.form.editedFields || {}, divisions: draft.form.divisions || [], currentDivisionIndex: draft.form.currentDivisionIndex || 0, results: draft.form.results || {}, uploading: {}, comments: draft.form.comments || '', extraPhotos: draft.form.extraPhotos || [], sourceVisitId: draft.form.sourceVisitId || null };
@@ -2710,8 +2700,8 @@ async function restoreDraft(draft) {
   state.form.apartmentLocation = draft.form.apartmentLocation || null;
   state.form.identityBeforeConfirmation = draft.form.identityBeforeConfirmation || null;
   state.form.composition = draft.form.composition || null;
-  state.form.sourceVisitId = null; // <--- ДОБАВИТЬ ЭТУ СТРОКУ
-  state.draftId = draft.draftId || window.db.uuid();
+  state.draftId = draft.draftId;
+  state.apartmentSelectionOriginal=null;state.compositionEdit=null;state.compositionExpanded={};state.volumeModal=null;state.photoLightbox=null;
   state.screen = draft.screen || 'newVisitKv';
   if (!state.form.apartment && state.screen === 'newVisitRef') state.screen = 'newVisitKv';
   await refreshRestoredPhotoUrls(state.form, state.draftId);
@@ -3776,9 +3766,10 @@ function renderConstructorRef(app) {
   const v=k=>e[k]!==undefined?e[k]:a[k];
   app.innerHTML=`<div class="card"><div class="step-header"><div class="step-progress">Шаг 2</div><h2>Справочные данные</h2></div>
   <div class="apartment-preview"><strong>Квартира №${escapeHtml(state.form.kvNumber)}</strong><br>Секция ${escapeHtml(a.section)} · Этаж ${escapeHtml(a.floor)} · №${escapeHtml(a.numberOnFloor)} на этаже</div>
-  <div class="field-group"><label class="field-label">Площадь, кв.м</label><input class="field-input" type="text" inputmode="decimal" value="${escapeHtml(v('area'))}" oninput="onRefEdit('area',this.value)"></div>
+  ${a.areaSource==='actual'||a.areaSource==='project'?`<div class="hint">Проектная приведённая: ${escapeHtml(a.projectArea||'нет данных')} м²<br>Фактическая: ${escapeHtml(a.actualArea||'нет данных')} м²<br>Источник исходной площади: ${a.areaSource==='actual'?'технический паспорт':'проект'}</div>`:''}
+  <div class="field-group"><label class="field-label">Площадь для осмотра, м²</label><input class="field-input" type="text" inputmode="decimal" value="${escapeHtml(v('area'))}" oninput="onRefEdit('area',this.value)"></div>
   <div class="field-group"><label class="field-label">Комнатность</label><input class="field-input" value="${escapeHtml(v('rooms'))}" oninput="onRefEdit('rooms',this.value)"></div>
-  <button class="btn btn-primary" onclick="onRefNext()">Далее →</button><button class="btn btn-secondary" onclick="backToKv()">← Назад</button></div>`;
+  <button class="btn btn-primary" onclick="onRefNext()">Далее →</button><button class="btn btn-secondary" onclick="backToKv()">← Назад</button><button class="btn btn-secondary" onclick="goHome()">Сохранить черновик и выйти</button></div>`;
 }
 function usesLegacyComposition() {
   const f=state.apartmentSelectionOriginal?state.apartmentSelectionOriginal.form:state.form;
@@ -3824,8 +3815,8 @@ function renderComposition(app){
     const expanded=state.compositionExpanded||{};
     app.innerHTML=`<div class="card"><div class="step-header">
 <div class="step-progress">${editing?'Изменение осмотра':'Шаг 3'}</div><h2>Состав квартиры</h2>
-<p>Квартира №${escapeHtml(state.form.kvNumber)}. Изменения только для текущего осмотра.</p></div>${m.top.map(x=>renderCompositionControl(c,x)).join('')}</div>
-    <div class="card"><h2>Объекты в помещениях</h2>${m.rooms.map(r=>`<div class="object-card"><button class="list-row" data-room="${escapeHtml(r.id)}" onclick="toggleCompositionRoom(this.dataset.room)">${escapeHtml(r.title)} <span style="margin-left:auto">${expanded[r.id]?'−':'+'}</span></button>${expanded[r.id]?r.controls.map(x=>renderCompositionControl(c,x)).join('')+r.types.map(t=>`<div class="field-group">${t.extra?`<button class="btn btn-secondary" data-field="${escapeHtml(t.field)}" onclick="trimCompositionTypes(this.dataset.field)">Убрать лишние типы конструкций</button>`:''}${t.ids.map((id,i)=>`<label class="field-label">Конструкция №${i+1}</label><select class="field-input" data-field="${escapeHtml(t.field)}" data-index="${i}" onchange="setCompositionType(this.dataset.field,Number(this.dataset.index),this.value)"><option value="">Выберите тип</option>${t.options.map(o=>`<option value="${escapeHtml(o.id)}" ${id===o.id?'selected':''}>${escapeHtml(o.label)}</option>`).join('')}</select>`).join('')}</div>`).join('')+(!r.controls.length&&!r.types.length?'<p>Стандартные объекты по правилам конструктора.</p>':''):''}</div>`).join('')}</div>
+<p>Квартира №${escapeHtml(state.form.kvNumber)}. Изменения только для текущего осмотра.</p></div>${m.top.map(x=>renderCompositionControl(c,x)).join('')}${renderWetOrder(m.wet)}</div>
+    <div class="card"><h2>Объекты в помещениях</h2>${m.rooms.map(r=>`<div class="object-card"><button class="list-row" data-room="${escapeHtml(r.id)}" onclick="toggleCompositionRoom(this.dataset.room)">${escapeHtml(r.displayTitle||r.title)} <span style="margin-left:auto">${expanded[r.id]?'−':'+'}</span></button>${expanded[r.id]?(r.projectTitle?`<p class="hint">По проекту: ${escapeHtml(r.projectTitle)}${r.projectArea?` · ${escapeHtml(String(r.projectArea).replace('.',','))} м²`:''}</p>`:'')+r.controls.map(x=>renderCompositionControl(c,x)).join('')+r.types.map(t=>`<div class="field-group">${t.extra||t.extraMarks?`<button class="btn btn-secondary" data-field="${escapeHtml(t.field)}" onclick="trimCompositionTypes(this.dataset.field)">Убрать лишние типы и марки конструкций</button>`:''}${t.ids.map((id,i)=>`<label class="field-label">Конструкция №${i+1}</label><select class="field-input" data-field="${escapeHtml(t.field)}" data-index="${i}" onchange="setCompositionType(this.dataset.field,Number(this.dataset.index),this.value)"><option value="">Выберите тип</option>${t.options.map(o=>`<option value="${escapeHtml(o.id)}" ${id===o.id?'selected':''}>${escapeHtml(o.label)}</option>`).join('')}</select>${t.markField?`<label class="field-label">Марка по проекту</label><input class="field-input" maxlength="300" data-field="${escapeHtml(t.field)}" data-index="${i}" value="${escapeHtml(t.marks[i]||'')}" placeholder="Не указана" onchange="setCompositionMark(this.dataset.field,Number(this.dataset.index),this.value)">`:''}`).join('')}</div>`).join('')+(!r.controls.length&&!r.types.length?'<p>Стандартные объекты по правилам конструктора.</p>':''):''}</div>`).join('')}</div>
     <div class="card"><h2>Всего помещений: ${m.rooms.length}</h2>${m.issues.length?`<div class="error-box">Требуется уточнить:<br>${m.issues.map(escapeHtml).join('<br>')}</div>`:'<p>Все необходимые параметры указаны.</p>'}<button class="btn btn-primary" 
 onclick="checkCompositionBeforeStart()">${editing?'Применить изменения':'Начать обследование'}</button><button class="btn btn-secondary" onclick="backFromComposition()">${editing?'Отменить изменения':'← Справочные данные'}</button>${editing?'':'<button class="btn btn-secondary" onclick="goHome()">На главную</button>'}
 </div>`;
@@ -3862,7 +3853,34 @@ function setCompositionType(field,index,value){return updateCompositionValues((v
   const raw=String(v[field]??'').trim();const arr=raw?raw.split(';').map(s=>s.trim()):[];
   while(arr.length<t.ids.length)arr.push('');arr[index]=value;v[field]=arr.join('; ');
 });}
-function trimCompositionTypes(field){if(!confirm('Убрать типы конструкций, которые не входят в выбранное количество?'))return;return updateCompositionValues((v,c)=>{const t=findCompositionTypes(c,field);if(!t)throw new Error('Нет правила конструкций');v[field]=t.ids.join('; ');});}
+function setCompositionMark(field,index,value){
+  return updateCompositionValues((v,c)=>{
+    const t=findCompositionTypes(c,field),mark=String(value??'').trim();
+    if(!t||!t.markField||!Number.isInteger(index)||index<0||index>=t.ids.length||mark.length>300||/[;\r\n]/.test(mark))throw new Error('Недопустимая марка: не используйте точку с запятой и перенос строки');
+    const arr=compositionList(v[t.markField]);
+    while(arr.length<t.ids.length)arr.push('');arr[index]=mark;
+    v[t.markField]=arr.join('; ');
+  });
+}
+function trimCompositionTypes(field){if(!confirm('Убрать типы и марки конструкций, которые не входят в выбранное количество?'))return;return updateCompositionValues((v,c)=>{const t=findCompositionTypes(c,field);if(!t)throw new Error('Нет правила конструкций');v[field]=t.ids.join('; ');if(t.markField)v[t.markField]=t.marks.join('; ');});}
+function renderWetOrder(wet){
+  if(!wet||wet.items.length<=1)return '';
+  return `<div class="field-group"><h3>Мокрые помещения по часовой стрелке от входа</h3><p class="hint">Начните вдоль левой стены. При изменении порядка данные остаются привязаны к проектному помещению.</p>${wet.order.map((v,i)=>`<label class="field-label">Мокрое помещение №${i+1}</label><select class="field-input" onchange="setWetOrder(${i},this.value)"><option value="">Не указано</option>${wet.items.map(o=>`<option value="${escapeHtml(o.token)}" ${v===o.token?'selected':''}>${escapeHtml(o.token)}</option>`).join('')}</select>`).join('')}</div>`;
+}
+function setWetOrder(index,value){
+  if(state.compositionEdit&&!confirm('Изменить номера обхода? Замечания и фото останутся у тех же проектных помещений.')){render();return;}
+  return updateCompositionValues((v,c)=>{
+    const wet=window.inspectionComposition.model(c).wet;
+    if(!wet||!Number.isInteger(index)||index<0||index>=wet.items.length||value&&!wet.items.some(x=>x.token===value))throw new Error('Неверное помещение');
+    const order=wet.order.slice(),raw=compositionList(v['Порядок мокрых помещений']),areas=compositionList(v['Площади мокрых помещений']);
+    const areaByToken=new Map(raw.map((k,i)=>[k,areas[i]||'']).filter(([k])=>k&&raw.filter(x=>x===k).length===1));
+    const previous=order[index],other=value?order.indexOf(value):-1;
+    if(other>=0&&other!==index)order[other]=previous;
+    order[index]=value;
+    v['Порядок мокрых помещений']=order.join('; ');
+    v['Площади мокрых помещений']=order.map(k=>areaByToken.get(k)||'').join('; ');
+  });
+}
 
 async function backFromComposition(){if(state.compositionEdit)return cancelCompositionEdit();if(state.apartmentTransition)return;
 state.apartmentTransition=true;try{if(!await saveInspectionDraft(state.form,'newVisitRef'))throw new Error('Не удалось сохранить состав');state.screen='newVisitRef';}catch(e){alert(e.message);}finally{state.apartmentTransition=false;render();}}
