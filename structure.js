@@ -220,6 +220,8 @@ function createInspectionComposition(bundle, form) {
   if (!apt) throw new Error('В кэше конструктора нет выбранной квартиры. Обновите справочник.');
   const c={schemaVersion:1,houseId:form.houseId,apartmentId:form.apartmentId,kvNumber:apt.kvNumber,location:{section:apt.section,floor:apt.floor,numberOnFloor:apt.numberOnFloor},loadedAt:bundle.loadedAt,config:bundle.config,remarks:bundle.remarks,values:{...apt.values}};
   c.presentationVersion=1;
+  validateEvidenceRules(bundle.config);
+  c.evidenceSchema=1;
   if(bundle.config.compositionModes&&bundle.config.compositionModes[form.houseId]==='simplified-v1')c.compositionMode='simplified-v1';
   if (!compositionMatches(c,form)) throw new Error('Координаты в кэше конструктора не совпадают. Обновите справочник.');
   // Учитываем изменения полей старого черновика, если обследование ещё не началось.
@@ -395,7 +397,40 @@ function constructorVariants(remarks,criterion){
   if(!compositionOwn(remarks,criterion))throw new Error('В снимке правил нет критерия: '+criterion);
   return Object.entries(remarks[criterion]).filter(([,v])=>typeof v==='string'||v&&v.showInApp!==false).map(([variant,v])=>({variant,text:typeof v==='string'?v:(v.text||''),requireVolume:typeof v==='string'?false:!!v.requireVolume,unit:typeof v==='string'?'':(v.unit||'')}));
 }
+// 2.1.59: правила фотофиксации, сохраняемые в снимке состава.
+const EVIDENCE_REASONS={absent:'Маркировка отсутствует',unreadable:'Маркировка нечитаема',inaccessible:'Нет доступа к маркировке'};
+function validateEvidenceRules(config){
+  if(config.evidenceSchema!==1||!Array.isArray(config.evidenceRules))throw new Error('Обновите справочник: нет правил фотофиксации V1');
+  const keys=new Set();
+  for(const r of config.evidenceRules){
+    if(!r||!['glazing','object'].includes(r.kind)||typeof r.target!=='string'||!/^[a-z][a-z0-9_]*$/.test(r.target)||typeof r.id!=='string'||!/^[a-z][a-z0-9_]{0,39}$/.test(r.id)||typeof r.label!=='string'||!r.label.trim()||r.label.length>120||typeof r.required!=='boolean'||!Number.isSafeInteger(r.min)||r.min<1||r.min>50||typeof r.active!=='boolean')throw new Error('Некорректное правило фотофиксации');
+    const k=r.kind+'/'+r.target+'/'+r.id;
+    if(keys.has(k))throw new Error('Повтор правила фотофиксации: '+k);keys.add(k);
+    if(!(r.kind==='glazing'?config.glazingTypes:config.objects).some(x=>x.id===r.target))throw new Error('Неизвестный тип объекта фотофиксации: '+r.target);
+  }
+  return true;
+}
+function evidenceRulesFor(c,o){
+  if(c.evidenceSchema!==1)return [];
+  const rules=c.config.evidenceRules.filter(r=>r.active&&(r.kind==='glazing'?o.glazingTypeId===r.target:o.objectId===r.target));
+  const ids=new Set();
+  return rules.map(r=>{if(ids.has(r.id))throw new Error('Конфликт категорий фотофиксации: '+r.id);ids.add(r.id);return {id:r.id,label:r.label,required:r.required,min:r.min};});
+}
+function evidenceEntries(o,rs,photoKey){
+  const rules=o.evidenceRules||[], data=rs.evidence||{};
+  if(!data||typeof data!=='object'||Array.isArray(data)||Object.keys(data).some(id=>!rules.some(r=>r.id===id)))throw new Error('Неизвестная категория фотофиксации');
+  const allKeys=new Set();
+  return rules.map(r=>{
+    const e=Object.prototype.hasOwnProperty.call(data,r.id)?data[r.id]:{photos:[],reason:''};
+    if(!e||!Array.isArray(e.photos)||typeof e.reason!=='string'||(e.reason&&!Object.prototype.hasOwnProperty.call(EVIDENCE_REASONS,e.reason)))throw new Error('Некорректная фотофиксация: '+r.label);
+    const keys=e.photos.map(p=>{const k=photoKey(p);if(!k||allKeys.has(k))throw new Error('Отсутствующее или повторное фото: '+r.label);allKeys.add(k);return k;});
+    if(r.required&&!e.reason&&keys.length<r.min)throw new Error(r.label+': добавьте фото (не менее '+r.min+') или укажите причину');
+    return {rule:r,photos:e.photos,reason:e.reason,keys};
+  });
+}
+
 function buildInspectionConstructorForm(c){
+  if(c.evidenceSchema!==undefined){if(c.evidenceSchema!==1)throw new Error("Неизвестная версия фотофиксации");validateEvidenceRules(c.config);}
   const model=compositionModel(c);
   if(model.issues.length)throw new Error('Уточните параметры:\n'+model.issues.join('\n'));
   if(!model.rooms.length)throw new Error('Не сформировано ни одного помещения');
@@ -420,6 +455,8 @@ function buildInspectionConstructorForm(c){
         const label=(type?type.label:rule.label)+(numbered?' №'+n:'');
         const object={key:objectKey,label,criterion,objectId:rule.id,objectIndex:n,glazingTypeId:type?type.id:null,glazingTypeLabel:type?type.label:null,variants:constructorVariants(c.remarks,criterion)};
         if(typeInfo&&typeInfo.markField)object.glazingMark=typeInfo.marks[n-1]||'';
+        const evidenceRules=evidenceRulesFor(c,object);
+        if(evidenceRules.length)object.evidenceRules=evidenceRules;
         objects.push(object);
       }
     }
