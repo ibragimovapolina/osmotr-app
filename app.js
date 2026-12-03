@@ -1,6 +1,6 @@
 // ================= НАСТРОЙКИ =================
 const API_URL = 'https://osmotr-layero-proxy-main.layero.app';
-const APP_VERSION = '2.1.57';
+const APP_VERSION = '2.1.58';
 
 // ================= СОСТОЯНИЕ =================
 const state = {
@@ -2705,6 +2705,7 @@ async function restoreDraft(draft) {
   state.screen = draft.screen || 'newVisitKv';
   if (!state.form.apartment && state.screen === 'newVisitRef') state.screen = 'newVisitKv';
   await refreshRestoredPhotoUrls(state.form, state.draftId);
+  if(state.screen==='composition')state.form.composition=await enableUnstartedCompositionMode(state.form);
 }
 
 // ================= УТИЛИТЫ =================
@@ -3775,6 +3776,18 @@ function usesLegacyComposition() {
   const f=state.apartmentSelectionOriginal?state.apartmentSelectionOriginal.form:state.form;
   return !!((f.divisions||[]).length||Object.keys(f.results||{}).length);
 }
+async function enableUnstartedCompositionMode(f){
+  const c=f.composition;
+  if(!c||c.compositionMode||(f.divisions||[]).length||Object.keys(f.results||{}).length)return c;
+  let modes=c.config&&c.config.compositionModes;
+  if(!modes){
+    // Не блокируем восстановление старого черновика при недоступности кэша.
+    try{const cache=await window.db.getInspectionConstructorCache();modes=cache&&cache.bundle&&cache.bundle.config&&cache.bundle.config.compositionModes;}
+    catch(e){console.warn('Режим состава: не удалось прочитать кэш',e.message);return c;}
+  }
+  if(modes&&modes[f.houseId]==='simplified-v1')return {...c,compositionMode:'simplified-v1',config:{...c.config,compositionModes:{...modes}}};
+  return c;
+}
 async function onRefNext() {
   if (usesLegacyComposition()) return onLegacyRefNext();
   if(state.apartmentTransition||state.isSubmitting||state.screen!=='newVisitRef'||!state.draftId)return;
@@ -3787,6 +3800,7 @@ async function onRefNext() {
       if(!cache||!cache.bundle)throw new Error('Конструктор не загружен. Обновите справочник при подключении к интернету.');
       c=window.inspectionComposition.create(cache.bundle,f);
     }
+    c=await enableUnstartedCompositionMode({...f,composition:c});
     window.inspectionComposition.model(c);
     const next={...f,composition:c};
     if(!await saveInspectionDraft(next,'composition'))throw new Error('Не удалось сохранить состав квартиры');
@@ -3795,14 +3809,17 @@ async function onRefNext() {
   }catch(e){alert(e.message);}finally{state.apartmentTransition=false;render();window.scrollTo(0,0);}
 }
 function renderCompositionControl(c,control){
-  const {field,label,kind}=control;
+  const {field,label,kind,optional}=control;
   const val=c.values[field];
+  const blank=String(val??'').trim()==='';
+  const fallback=window.inspectionComposition.fallback(c,field);
   const data=`data-field="${escapeHtml(field)}"`;
-  if(kind==='choice')return `<div class="field-group"><label class="field-label">${escapeHtml(label)}</label><select class="field-input" ${data} onchange="setCompositionValue(this.dataset.field,this.value)"><option value="">Не указано</option>${control.options.map(v=>`<option value="${escapeHtml(v)}" ${String(val??'').trim().toLowerCase()===v.trim().toLowerCase()?'selected':''}>${escapeHtml(v)}</option>`).join('')}</select></div>`;
+  if(kind==='choice')return `<div class="field-group"><label class="field-label">${escapeHtml(label)}</label><select class="field-input" ${data} onchange="setCompositionValue(this.dataset.field,this.value)"><option value="">${optional?'Не указано (необязательно; по умолчанию: '+escapeHtml(fallback)+')':'Не указано'}</option>${control.options.map(v=>`<option value="${escapeHtml(v)}" ${String(val??'').trim().toLowerCase()===v.trim().toLowerCase()?'selected':''}>${escapeHtml(v)}</option>`).join('')}</select></div>`;
   const n=window.inspectionComposition.count(val,kind==='flag');
+  const effective=window.inspectionComposition.count(window.inspectionComposition.effective(c,field),kind==='flag');
   if(kind==='flag')return `<div class="field-group"><label class="field-label">${escapeHtml(label)}</label><select class="field-input" ${data} onchange="setCompositionValue(this.dataset.field,this.value)"><option value="">Не указано</option><option value="1" ${n===1?'selected':''}>Есть</option><option value="0" ${n===0?'selected':''}>Нет</option></select></div>`;
   const locked=field==='Комнат (число)'&&String(c.values['Тип кухни']||'').trim().toLowerCase()==='кухня-ниша';
-  return `<div style="display:flex;align-items:center;gap:8px;margin:12px 0"><span style="flex:1">${escapeHtml(label)}</span><button class="chip" ${data} ${n===0?'disabled':''} onclick="stepComposition(this.dataset.field,-1)">−</button><strong style="min-width:24px;text-align:center;${n===null?'color:#a66a00':''}">${n===null?'?':n}</strong><button class="chip" ${data} ${locked||n>=50?'disabled':''} onclick="stepComposition(this.dataset.field,1)">+</button></div>${n===null?'<p style="font-size:12px">«−» — указать 0, «+» — указать 1.</p>':''}`;
+  return `<div style="display:flex;align-items:center;gap:8px;margin:12px 0"><span style="flex:1">${escapeHtml(label)}</span><button class="chip" ${data} ${effective===0&&!blank?'disabled':''} onclick="stepComposition(this.dataset.field,-1)">−</button><strong style="min-width:24px;text-align:center;${n===null?'color:#a66a00':''}">${n===null?(optional&&blank?'—':'?'):n}</strong><button class="chip" ${data} ${locked||effective>=50?'disabled':''} onclick="stepComposition(this.dataset.field,1)">+</button></div>${optional&&blank?`<p class="hint">Не указано (необязательно). В форме: ${escapeHtml(String(effective??'—'))}.</p>`:n===null?'<p style="font-size:12px">«−» — указать 0, «+» — указать 1.</p>':''}${optional&&!blank?`<button class="chip" ${data} onclick="setCompositionValue(this.dataset.field,'')">Не указано</button>`:''}`;
 }
 
 function renderComposition(app){
@@ -3815,8 +3832,8 @@ function renderComposition(app){
     const expanded=state.compositionExpanded||{};
     app.innerHTML=`<div class="card"><div class="step-header">
 <div class="step-progress">${editing?'Изменение осмотра':'Шаг 3'}</div><h2>Состав квартиры</h2>
-<p>Квартира №${escapeHtml(state.form.kvNumber)}. Изменения только для текущего осмотра.</p></div>${m.top.map(x=>renderCompositionControl(c,x)).join('')}${renderWetOrder(m.wet)}</div>
-    <div class="card"><h2>Объекты в помещениях</h2>${m.rooms.map(r=>`<div class="object-card"><button class="list-row" data-room="${escapeHtml(r.id)}" onclick="toggleCompositionRoom(this.dataset.room)">${escapeHtml(r.displayTitle||r.title)} <span style="margin-left:auto">${expanded[r.id]?'−':'+'}</span></button>${expanded[r.id]?(r.projectTitle?`<p class="hint">По проекту: ${escapeHtml(r.projectTitle)}${r.projectArea?` · ${escapeHtml(String(r.projectArea).replace('.',','))} м²`:''}</p>`:'')+r.controls.map(x=>renderCompositionControl(c,x)).join('')+r.types.map(t=>`<div class="field-group">${t.extra||t.extraMarks?`<button class="btn btn-secondary" data-field="${escapeHtml(t.field)}" onclick="trimCompositionTypes(this.dataset.field)">Убрать лишние типы и марки конструкций</button>`:''}${t.ids.map((id,i)=>`<label class="field-label">Конструкция №${i+1}</label><select class="field-input" data-field="${escapeHtml(t.field)}" data-index="${i}" onchange="setCompositionType(this.dataset.field,Number(this.dataset.index),this.value)"><option value="">Выберите тип</option>${t.options.map(o=>`<option value="${escapeHtml(o.id)}" ${id===o.id?'selected':''}>${escapeHtml(o.label)}</option>`).join('')}</select>${t.markField?`<label class="field-label">Марка по проекту</label><input class="field-input" maxlength="300" data-field="${escapeHtml(t.field)}" data-index="${i}" value="${escapeHtml(t.marks[i]||'')}" placeholder="Не указана" onchange="setCompositionMark(this.dataset.field,Number(this.dataset.index),this.value)">`:''}`).join('')}</div>`).join('')+(!r.controls.length&&!r.types.length?'<p>Стандартные объекты по правилам конструктора.</p>':''):''}</div>`).join('')}</div>
+<p>Квартира №${escapeHtml(state.form.kvNumber)}. Изменения только для текущего осмотра.</p>${c.compositionMode==='simplified-v1'?'<p class="hint">Упрощённый режим: новые параметры необязательны. При пропуске используются значения для построения привычной формы.</p>':''}</div>${m.top.map(x=>renderCompositionControl(c,x)).join('')}${renderWetOrder(m.wet)}</div>
+    <div class="card"><h2>Объекты в помещениях</h2>${m.rooms.map(r=>`<div class="object-card"><button class="list-row" data-room="${escapeHtml(r.id)}" onclick="toggleCompositionRoom(this.dataset.room)">${escapeHtml(r.displayTitle||r.title)} <span style="margin-left:auto">${expanded[r.id]?'−':'+'}</span></button>${expanded[r.id]?(r.projectTitle?`<p class="hint">По проекту: ${escapeHtml(r.projectTitle)}${r.projectArea?` · ${escapeHtml(String(r.projectArea).replace('.',','))} м²`:''}</p>`:'')+r.controls.map(x=>renderCompositionControl(c,x)).join('')+r.types.map(t=>`<div class="field-group">${t.extra||t.extraMarks?`<button class="btn btn-secondary" data-field="${escapeHtml(t.field)}" onclick="trimCompositionTypes(this.dataset.field)">Убрать лишние типы и марки конструкций</button>`:''}${t.ids.map((id,i)=>`<label class="field-label">Конструкция №${i+1}</label><select class="field-input" data-field="${escapeHtml(t.field)}" data-index="${i}" onchange="setCompositionType(this.dataset.field,Number(this.dataset.index),this.value)"><option value="">${t.optional?'Не указано (по умолчанию окно)':'Выберите тип'}</option>${t.options.map(o=>`<option value="${escapeHtml(o.id)}" ${(t.optional?t.specifiedIds[i]:id)===o.id?'selected':''}>${escapeHtml(o.label)}</option>`).join('')}</select>${t.markField?`<label class="field-label">Марка по проекту</label><input class="field-input" maxlength="300" data-field="${escapeHtml(t.field)}" data-index="${i}" value="${escapeHtml(t.marks[i]||'')}" placeholder="Не указана" onchange="setCompositionMark(this.dataset.field,Number(this.dataset.index),this.value)">`:''}`).join('')}</div>`).join('')+(!r.controls.length&&!r.types.length?'<p>Стандартные объекты по правилам конструктора.</p>':''):''}</div>`).join('')}</div>
     <div class="card"><h2>Всего помещений: ${m.rooms.length}</h2>${m.issues.length?`<div class="error-box">Требуется уточнить:<br>${m.issues.map(escapeHtml).join('<br>')}</div>`:'<p>Все необходимые параметры указаны.</p>'}<button class="btn btn-primary" 
 onclick="checkCompositionBeforeStart()">${editing?'Применить изменения':'Начать обследование'}</button><button class="btn btn-secondary" onclick="backFromComposition()">${editing?'Отменить изменения':'← Справочные данные'}</button>${editing?'':'<button class="btn btn-secondary" onclick="goHome()">На главную</button>'}
 </div>`;
@@ -3842,7 +3859,7 @@ async function updateCompositionValues(change){
 }
 function setCompositionValue(field,value){return updateCompositionValues(v=>{v[field]=value;if(field==='Тип кухни'&&value==='Кухня-ниша')v['Комнат (число)']=0;});}
 function stepComposition(field,delta){return updateCompositionValues((v,c)=>{
-  const prev=window.inspectionComposition.count(v[field]);
+  const prev=window.inspectionComposition.count(window.inspectionComposition.effective(c,field));
   const n=prev===null?(delta>0?1:0):Math.max(0,Math.min(50,prev+delta));
   // Список типов не обрезаем автоматически; при уменьшении числа можно явно подтвердить обрезку.
   v[field]=n;
@@ -3862,10 +3879,10 @@ function setCompositionMark(field,index,value){
     v[t.markField]=arr.join('; ');
   });
 }
-function trimCompositionTypes(field){if(!confirm('Убрать типы и марки конструкций, которые не входят в выбранное количество?'))return;return updateCompositionValues((v,c)=>{const t=findCompositionTypes(c,field);if(!t)throw new Error('Нет правила конструкций');v[field]=t.ids.join('; ');if(t.markField)v[t.markField]=t.marks.join('; ');});}
+function trimCompositionTypes(field){if(!confirm('Убрать типы и марки конструкций, которые не входят в выбранное количество?'))return;return updateCompositionValues((v,c)=>{const t=findCompositionTypes(c,field);if(!t)throw new Error('Нет правила конструкций');v[field]=(t.optional?t.rawTypes:t.ids).join('; ');if(t.markField)v[t.markField]=t.marks.join('; ');});}
 function renderWetOrder(wet){
   if(!wet||wet.items.length<=1)return '';
-  return `<div class="field-group"><h3>Мокрые помещения по часовой стрелке от входа</h3><p class="hint">Начните вдоль левой стены. При изменении порядка данные остаются привязаны к проектному помещению.</p>${wet.order.map((v,i)=>`<label class="field-label">Мокрое помещение №${i+1}</label><select class="field-input" onchange="setWetOrder(${i},this.value)"><option value="">Не указано</option>${wet.items.map(o=>`<option value="${escapeHtml(o.token)}" ${v===o.token?'selected':''}>${escapeHtml(o.token)}</option>`).join('')}</select>`).join('')}</div>`;
+  return `<div class="field-group"><h3>Мокрые помещения по часовой стрелке от входа${wet.optional?' (необязательно)':''}</h3><p class="hint">Начните вдоль левой стены. При изменении порядка данные остаются привязаны к проектному помещению.</p>${wet.order.map((v,i)=>`<label class="field-label">Мокрое помещение №${i+1}</label><select class="field-input" onchange="setWetOrder(${i},this.value)"><option value="">Не указано</option>${wet.items.map(o=>`<option value="${escapeHtml(o.token)}" ${v===o.token?'selected':''}>${escapeHtml(o.token)}</option>`).join('')}</select>`).join('')}</div>`;
 }
 function setWetOrder(index,value){
   if(state.compositionEdit&&!confirm('Изменить номера обхода? Замечания и фото останутся у тех же проектных помещений.')){render();return;}
