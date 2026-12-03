@@ -1,6 +1,6 @@
 // ================= НАСТРОЙКИ =================
 const API_URL = 'https://osmotr-layero-proxy-main.layero.app';
-const APP_VERSION = '2.1.58';
+const APP_VERSION = '2.1.59';
 
 // ================= СОСТОЯНИЕ =================
 const state = {
@@ -549,7 +549,7 @@ function renderStatusLine() {
   const isBad = apiMeta && apiMeta.ok === false && (Date.now() - apiMeta.at) < 10 * 60 * 1000;
   let cls, text;
   if (!online) { cls = 'offline'; text = 'Офлайн — данные сохраняются локально'; }
-  else if (isBad) { cls = 'warning'; text = 'Работают только белые списки'; }
+  else if (isBad) { cls = 'warning'; text = 'Сеть плохо себя чувствует'; }
   else { cls = 'online'; text = 'Онлайн'; }
   return `
     <div class="status-line" ontouchstart="startBannerLongPress()" ontouchend="cancelBannerLongPress()" ontouchcancel="cancelBannerLongPress()" onmousedown="startBannerLongPress()" onmouseup="cancelBannerLongPress()" onmouseleave="cancelBannerLongPress()">
