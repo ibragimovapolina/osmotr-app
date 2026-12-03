@@ -220,6 +220,7 @@ function createInspectionComposition(bundle, form) {
   if (!apt) throw new Error('В кэше конструктора нет выбранной квартиры. Обновите справочник.');
   const c={schemaVersion:1,houseId:form.houseId,apartmentId:form.apartmentId,kvNumber:apt.kvNumber,location:{section:apt.section,floor:apt.floor,numberOnFloor:apt.numberOnFloor},loadedAt:bundle.loadedAt,config:bundle.config,remarks:bundle.remarks,values:{...apt.values}};
   c.presentationVersion=1;
+  if(bundle.config.compositionModes&&bundle.config.compositionModes[form.houseId]==='simplified-v1')c.compositionMode='simplified-v1';
   if (!compositionMatches(c,form)) throw new Error('Координаты в кэше конструктора не совпадают. Обновите справочник.');
   // Учитываем изменения полей старого черновика, если обследование ещё не началось.
   const legacy={roomsNum:'Комнат (число)',bathrooms:'Санузлов',wardrobe:'Гардеробная',laundry:'Прачечная',winR1:'Окон в комн. №1',winR2:'Окон в комн. №2',winR3:'Окон в комн. №3',winK:'Окон на кухне'};
@@ -241,6 +242,32 @@ function compositionProjectArea(value){
   const n=Number(raw.replace(',','.'));
   return Number.isFinite(n)&&n>0?n:null;
 }
+// 2.1.58: значения для построения формы, не запись проектных данных.
+function compositionSimplified(c){return c.compositionMode==='simplified-v1';}
+function compositionFallback(c,field){
+  if(!compositionSimplified(c))return undefined;
+  if(field==='Тип кухни')return 'Кухня';
+  if(field==='Уборных')return 0;
+  if(field==='Лоджий')return 1;
+  // Старая форма показывала одно окно при незаполненном количестве.
+  if(/^Окон (в комн\. №\d+|на кухне|на лоджии №\d+)$/.test(field))return 1;
+  if(field==='Окон в гардеробной')return 0;
+  if(field==='Радиаторов в гардеробной'){
+    const n=compositionCount(c.values['Окон в гардеробной']);
+    return n===null?0:n;
+  }
+  if(/^Радиаторов (в комн\. №\d+|на кухне)$/.test(field)){
+    const n=compositionCount(compositionEffective(c,field.replace('Радиаторов','Окон')));
+    return n===null?undefined:n;
+  }
+  return undefined;
+}
+function compositionEffective(c,field){
+  const raw=c.values[field];
+  if(compositionText(raw)!=='')return raw;
+  const fallback=compositionFallback(c,field);
+  return fallback===undefined?raw:fallback;
+}
 function compositionWetModel(c,rooms,issues){
   if(c.presentationVersion!==1)return null;
   const wet=rooms.filter(r=>r.roomType==='su'||r.roomType==='ubornaya');
@@ -254,8 +281,9 @@ function compositionWetModel(c,rooms,issues){
   const valid=raw.length===items.length&&new Set(raw).size===raw.length&&raw.every(v=>known.has(v));
   const order=valid?raw:(items.length===1?[items[0].token]:Array.from({length:items.length},(_,i)=>known.has(raw[i])&&raw.indexOf(raw[i])===i?raw[i]:''));
   const complete=valid||items.length<=1;
-  if(!complete)issues.add('Укажите порядок мокрых помещений по часовой стрелке от входа');
-  if(complete&&wet.length){
+  const simplified=compositionSimplified(c);
+  if(!complete&&!simplified)issues.add('Укажите порядок мокрых помещений по часовой стрелке от входа');
+  if(complete&&wet.length&&(!simplified||valid)){
     const ordered=order.map((token,i)=>{
       const item=items.find(x=>x.token===token), room=wet.find(r=>r.id===item.id);
       room.displayTitle='Мокрое помещение №'+(i+1);
@@ -266,10 +294,12 @@ function compositionWetModel(c,rooms,issues){
     let i=0;
     for(let j=0;j<rooms.length;j++)if(wet.includes(rooms[j]))rooms[j]=ordered[i++];
   }
-  return {items,order,complete};
+  return {items,order,complete,optional:simplified};
 }
 function compositionModel(c) {
   const values=c.values, cfg=c.config;
+  const simplified=compositionSimplified(c);
+  const effective=field=>compositionEffective(c,field);
   const rooms=[], top=new Map(), issues=new Set();
   const activeRooms=cfg.rooms.filter(r=>r.active).sort((a,b)=>a.order-b.order);
   const activeObjects=cfg.objects.filter(r=>r.active).sort((a,b)=>a.order-b.order);
@@ -280,22 +310,22 @@ function compositionModel(c) {
     rules.forEach(r=>{if(r.conditionField){const f=compositionField(r.conditionField,n);if(!fields.has(f))fields.set(f,[]);const a=fields.get(f);if(!a.includes(r.conditionValue))a.push(r.conditionValue);}});
     return fields;
   };
-  const condition=(r,n)=>!r.conditionField||norm(values[compositionField(r.conditionField,n)])===norm(r.conditionValue);
+  const condition=(r,n)=>!r.conditionField||norm(effective(compositionField(r.conditionField,n)))===norm(r.conditionValue);
   const conditionControls=(rules,n,map)=>{
     for(const [field,options] of conditionOptions(rules,n)){
-      map.set(field,{field,label:field,kind:'choice',options});
-      if(!options.some(v=>norm(v)===norm(values[field])))issues.add('Уточните: '+field);
+      map.set(field,{field,label:field,kind:'choice',options,optional:compositionFallback(c,field)!==undefined});
+      if(!options.some(v=>norm(v)===norm(effective(field))))issues.add('Уточните: '+field);
     }
   };
   const numberControl=(map,field,label,kind)=>{
     const old=map.get(field);
     if(old && old.kind!==kind)throw new Error('Несовместимые правила поля '+field);
-    map.set(field,{field,label,kind});
-    const count=compositionCount(values[field],kind==='flag');
+    map.set(field,{field,label,kind,optional:compositionFallback(c,field)!==undefined});
+    const count=compositionCount(effective(field),kind==='flag');
     if(count===null)issues.add('Уточните: '+field);
     return count;
   };
-  const kitchen=norm(values['Тип кухни']);
+  const kitchen=norm(effective('Тип кухни'));
   const studio=kitchen===norm('Кухня-ниша');
   conditionControls(activeRooms,1,top);
   for(const r of activeRooms){
@@ -320,10 +350,13 @@ function compositionModel(c) {
           const gf=compositionField(o.glazingField,n);
           const raw=compositionText(values[gf]);
           const arr=raw?raw.split(';').map(s=>s.trim()):[];
-          const ids=Array.from({length:count},(_,i)=>{const a=norm(arr[i]);const t=glazingTypes.find(t=>norm(t.id)===a||norm(t.label)===a);return t?t.id:'';});
-          if(arr.length>count)issues.add(title+': лишние типы конструкций — уточните количество или приведите список к нему');
+          const specifiedIds=Array.from({length:count},(_,i)=>{const a=norm(arr[i]);const t=glazingTypes.find(t=>norm(t.id)===a||norm(t.label)===a);return t?t.id:'';});
+          const ids=specifiedIds.map((id,i)=>id||(simplified&&!compositionText(arr[i])&&glazingTypes.some(t=>t.id==='window')?'window':''));
+          const extra=simplified?arr.slice(count).some(Boolean):arr.length>count;
+          if(extra)issues.add(title+': лишние типы конструкций — уточните количество или приведите список к нему');
           if(ids.some(v=>!v))issues.add(title+': выберите тип каждой конструкции');
-          typeInfo={field:gf,quantityField:o.source==='Фиксированное'?null:field,ids,extra:arr.length>count,options:glazingTypes};
+          typeInfo={field:gf,quantityField:o.source==='Фиксированное'?null:field,ids,extra,options:glazingTypes};
+          if(simplified)Object.assign(typeInfo,{optional:true,specifiedIds,rawTypes:arr.slice(0,count)});
           if(c.presentationVersion===1){
             const markField=compositionMarkField(o.glazingField,n);
             if(markField){
@@ -345,7 +378,7 @@ function compositionModel(c) {
   const wet=compositionWetModel(c,rooms,issues);
   return {top:[...top.values()],rooms,issues:[...issues],wet};
 }
-window.inspectionComposition = {create:createInspectionComposition,matches:compositionMatches,model:compositionModel,count:compositionCount};
+window.inspectionComposition = {create:createInspectionComposition,matches:compositionMatches,model:compositionModel,count:compositionCount,effective:compositionEffective,fallback:compositionFallback};
 // Динамическая форма: постоянные ключи не зависят от названий и нумерации на экране.
 function constructorRoomKey(type,n){
   if(type==='zhk'||type==='su')return type+n;
