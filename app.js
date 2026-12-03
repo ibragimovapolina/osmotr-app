@@ -1,6 +1,6 @@
 // ================= НАСТРОЙКИ =================
 const API_URL = 'https://osmotr-layero-proxy-main.layero.app';
-const APP_VERSION = '2.1.59';
+const APP_VERSION = '2.1.60';
 
 // ================= СОСТОЯНИЕ =================
 const state = {
@@ -549,7 +549,7 @@ function renderStatusLine() {
   const isBad = apiMeta && apiMeta.ok === false && (Date.now() - apiMeta.at) < 10 * 60 * 1000;
   let cls, text;
   if (!online) { cls = 'offline'; text = 'Офлайн — данные сохраняются локально'; }
-  else if (isBad) { cls = 'warning'; text = 'Сеть плохо себя чувствует'; }
+  else if (isBad) { cls = 'warning'; text = 'Работают только белые списки'; }
   else { cls = 'online'; text = 'Онлайн'; }
   return `
     <div class="status-line" ontouchstart="startBannerLongPress()" ontouchend="cancelBannerLongPress()" ontouchcancel="cancelBannerLongPress()" onmousedown="startBannerLongPress()" onmouseup="cancelBannerLongPress()" onmouseleave="cancelBannerLongPress()">
@@ -881,6 +881,7 @@ function renderVisitCard(v) {
           if (Array.isArray(rs.commonPhotos)) n += rs.commonPhotos.length;
           if (Array.isArray(rs.photos)) n += rs.photos.length;
           if (rs.photosByVariant) Object.keys(rs.photosByVariant).forEach(vv => { n += (rs.photosByVariant[vv] || []).length; });
+          Object.values(rs.evidence||{}).forEach(e=>{n+=(e.photos||[]).length;});
           return sum + n;
         }, 0) : 0;
     const extraCount = (v.payload && v.payload.extraPhotos) ? v.payload.extraPhotos.length : 0;
@@ -1756,6 +1757,7 @@ function inspectionPhotoIds(form) {
     add(rs.commonPhotos);
     add(rs.photos);
     Object.values(rs.photosByVariant || {}).forEach(add);
+    Object.values(rs.evidence||{}).forEach(e=>add(e.photos));
   });
   add(form.extraPhotos);
   return ids;
@@ -1780,9 +1782,9 @@ function reconcileInspection(oldForm, divisions) {
       return;
     }
     const photos = (rs.commonPhotos || []).length + (rs.photos || []).length +
-      Object.values(rs.photosByVariant || {}).reduce((n, arr) => n + (arr || []).length, 0);
+      Object.values(rs.photosByVariant || {}).reduce((n, arr) => n + (arr || []).length, 0) + Object.values(rs.evidence||{}).reduce((n,e)=>n+(e.photos||[]).length,0);
     const answers = (rs.selected || []).length + (String(rs.custom || '').trim() ? 1 : 0);
-    if (answers || photos || rs.noIssues || Object.keys(rs.volumes || {}).length) {
+    if (answers || photos || rs.noIssues || Object.keys(rs.volumes || {}).length || Object.values(rs.evidence||{}).some(e=>e.reason)) {
       removed.push((labels.get(key) || key) + ' — ' + answers + ' замеч., ' + photos + ' фото' +
         (rs.noIssues ? ', «Замечаний нет»' : ''));
     }
@@ -1955,6 +1957,29 @@ ${isConstructorInspection(state.form)&&state.form.currentDivisionIndex===0?'← 
   `;
 }
 
+function findEvidenceRule(stateKey,id){
+  for(const d of state.form.divisions||[])for(const o of d.objects||[])if(d.key+'.'+o.key===stateKey)return (o.evidenceRules||[]).find(r=>r.id===id);
+  return null;
+}
+function renderEvidenceSections(stateKey,obj,rs){
+  return (obj.evidenceRules||[]).map(r=>{
+    const e=(rs.evidence||{})[r.id]||{photos:[],reason:''};
+    const token='__evidence__'+r.id;
+    const thumbs=e.photos.map((p,i)=>`<div class="photo-item"><img src="${escapeAttr(p.localUrl||p.url||'')}" alt="Фото ${i+1}" class="photo-thumb"><button type="button" class="photo-remove" onclick="removePhotoFromSection('${escapeAttr(stateKey)}','${token}',${i},true)">${iconX(14)}</button></div>`).join('');
+    const u=state.form.uploading[stateKey+'__'+token];
+    return `<div class="photo-section common-view"><div class="photo-section-title">${escapeHtml(r.label)}${r.required?' *':''}${r.required&&r.min>1?' (мин. '+r.min+')':''}</div><div class="photo-list">${thumbs}${u?`<div class="photo-item photo-uploading"><div class="photo-spinner"></div><div class="photo-uploading-text">${u.current} из ${u.total}</div></div>`:''}</div><label class="photo-add-label"><input type="file" accept="image/*" multiple style="display:none" onchange="onPhotoSelected2(event,'${escapeAttr(stateKey)}','${token}',true)"><span class="photo-add-btn">${iconCamera(18)}<span>Добавить фото</span></span></label><details ${e.reason?'open':''}><summary class="hint">Указать причину отсутствия фото</summary><select class="field-input" aria-label="Причина отсутствия фото" onchange="setEvidenceReason('${escapeAttr(stateKey)}','${r.id}',this.value)"><option value="">Указать причину отсутствия фото</option>${Object.entries(EVIDENCE_REASONS).map(([k,v])=>`<option value="${k}" ${e.reason===k?'selected':''}>${escapeHtml(v)}</option>`).join('')}</select></details></div>`;
+  }).join('');
+}
+async function setEvidenceReason(stateKey,id,reason){
+  if(state.draftNavigation||state.apartmentTransition||state.isSubmitting||_deletingPhoto||Object.keys(state.form.uploading||{}).length)return updateObjectCard(stateKey);
+  if(!findEvidenceRule(stateKey,id)||reason&&!Object.prototype.hasOwnProperty.call(EVIDENCE_REASONS,reason))return;
+  const rs=state.form.results[stateKey]||{selected:[],custom:'',noIssues:false,commonPhotos:[],photosByVariant:{},volumes:{}};
+  rs.evidence=rs.evidence||{};const e=rs.evidence[id]||(rs.evidence[id]={photos:[],reason:''});const old=e.reason;
+  e.reason=reason;rs.error=null;state.form.results[stateKey]=rs;
+  if(!await autoSave()){e.reason=old;alert('Не удалось сохранить причину. Повторите выбор.');}updateObjectCard(stateKey);
+}
+function evidenceLocalKey(p){return p&&(p.photoId||p.url||(p.remote&&p.remote.url));}
+
 function renderObjectCard(divKey, obj) {
   const stateKey = divKey + '.' + obj.key;
   const objState = state.form.results[stateKey] || { selected: [], custom: '', noIssues: false, commonPhotos: [], photosByVariant: {}, volumes: {} };
@@ -2053,6 +2078,7 @@ function renderObjectCard(divKey, obj) {
     <div class="object-card" data-state-key="${escapeAttr(stateKey)}">
       <div class="object-title">${escapeHtml(obj.label)}</div>${Object.prototype.hasOwnProperty.call(obj,'glazingMark')?`<div class="hint">Марка: ${escapeHtml(obj.glazingMark||'не указана')}</div>`:``}
       ${commonSection}
+      ${renderEvidenceSections(stateKey,obj,objState)}
       <div class="chips-row">${noIssuesHtml}</div>
       <div class="chips-with-photos">${variantsHtml}</div>
       ${customHtml}
@@ -2123,7 +2149,10 @@ function onCustomInput(stateKey, value) {
 }
 
 // ================= ФОТО =================
-async function onPhotoSelected2(event, stateKey, variantKey) {
+async function onPhotoSelected2(event, stateKey, variantKey, evidence=false) {
+  if(state.draftNavigation||state.apartmentTransition||state.isSubmitting||_deletingPhoto||Object.keys(state.form.uploading||{}).length)return;
+  const evidenceId=evidence?variantKey.slice("__evidence__".length):null;
+  if(evidence&&!findEvidenceRule(stateKey,evidenceId))return;
   const files = Array.from(event.target.files || []);
   if (!files.length) return;
   event.target.value = '';
@@ -2141,7 +2170,9 @@ async function onPhotoSelected2(event, stateKey, variantKey) {
   const objectKey = stateKey.split('.')[1];
   const draftId = state.draftId || (state.draftId = window.db.uuid());
   const isCommon = variantKey === '__common__';
-  const photosArray = isCommon ? rs.commonPhotos : (rs.photosByVariant[variantKey] || []);
+  let photosArray;
+  if(evidence){rs.evidence=rs.evidence||{};photosArray=(rs.evidence[evidenceId]||(rs.evidence[evidenceId]={photos:[],reason:""})).photos;}
+  else photosArray = isCommon ? rs.commonPhotos : (rs.photosByVariant[variantKey] || []);
 
   for (let i = 0; i < files.length; i++) {
     state.form.uploading[uploadKey] = { current: i + 1, total: files.length };
@@ -2149,7 +2180,7 @@ async function onPhotoSelected2(event, stateKey, variantKey) {
     try {
       const file = files[i];
       const blob = await compressImageToBlob(file);
-      const fileName = buildFileName(divisionKey, objectKey, i + 1 + photosArray.length);
+      const fileName = buildFileName(divisionKey, objectKey+(evidence?"_evidence_"+evidenceId:""), i + 1 + photosArray.length);
       const photoId = window.db.uuid();
       const localUrl = URL.createObjectURL(blob);
 
@@ -2169,7 +2200,8 @@ async function onPhotoSelected2(event, stateKey, variantKey) {
         photoId: photoId, 
         visitClientId: draftId, 
         stateKey: stateKey, 
-        variantKey: isCommon ? '' : variantKey, 
+        variantKey: evidence ? '' : isCommon ? '' : variantKey,
+        ...(evidence?{evidenceId}:{}), 
         fileName: fileName, 
         kvNumber: kv, 
         opfsFileName: opfsSaved ? opfsFileName : null, // <--- Добавлено поле для OPFS
@@ -2188,7 +2220,8 @@ async function onPhotoSelected2(event, stateKey, variantKey) {
 
       const photoItem = { photoId: photoId, localUrl: localUrl, name: fileName, objectKey: objectKey, divisionKey: divisionKey, variantKey: isCommon ? '' : variantKey };
       
-      if (isCommon) rs.commonPhotos.push(photoItem);
+      if(evidence) photosArray.push(photoItem);
+      else if (isCommon) rs.commonPhotos.push(photoItem);
       else { 
         if (!rs.photosByVariant[variantKey]) rs.photosByVariant[variantKey] = []; 
         rs.photosByVariant[variantKey].push(photoItem); 
@@ -2206,10 +2239,10 @@ async function onPhotoSelected2(event, stateKey, variantKey) {
   updateObjectCard(stateKey);
 }
 
-async function removePhotoFromSection(stateKey, variantKey, index) {
+async function removePhotoFromSection(stateKey, variantKey, index, evidence=false) {
   if(_deletingPhoto||state.draftNavigation||state.apartmentTransition||state.isSubmitting||Object.keys(state.form.uploading||{}).length)return;
   const rs=state.form.results[stateKey];if(!rs)return;
-  const arr=variantKey==='__common__'?(rs.commonPhotos||[]):((rs.photosByVariant||{})[variantKey]||[]);
+  const arr=evidence?(((rs.evidence||{})[variantKey.slice('__evidence__'.length)]||{}).photos||[]):variantKey==='__common__'?(rs.commonPhotos||[]):((rs.photosByVariant||{})[variantKey]||[]);
   if(!arr[index]||!confirm('Удалить это фото?'))return;
   _deletingPhoto=true;
   const id=state.draftId, photo=arr[index];
@@ -2429,6 +2462,8 @@ async function onDivisionNext() {
       return;
     }
 
+    try{evidenceEntries(obj,rs,evidenceLocalKey);}catch(e){rs.error=e.message;state.form.results[stateKey]=rs;hasError=true;if(!firstErrorKey)firstErrorKey=stateKey;return;}
+
     // 3. НОВАЯ ПРОВЕРКА: Проверка на заполнение объемов
     if (rs.selected && rs.selected.length > 0) {
       const volumes = rs.volumes || {};
@@ -2494,6 +2529,7 @@ function onDivisionBack() {
 async function submitVisit() {
   if (state.isSubmitting || state.apartmentTransition || state.compositionEdit || state.apartmentSelectionOriginal || _deletingPhoto) return;
   const dynamic = isConstructorInspection(state.form);
+  if(state.form.composition&&state.form.composition.evidenceSchema===1&&(!window.sync||window.sync.evidenceSchema!==1||!window.db||window.db.evidenceSchema!==1)){alert('Обновление приложения не завершено. Черновик сохранён.');return;}
   if (dynamic && (!window.sync || window.sync.constructorSchema !== 1)) { alert('Обновление приложения не завершено. Черновик сохранён.'); return; }
   if (dynamic || state.form.composition) {
     try { validateConstructorBeforeQueue(state.form); }
@@ -2586,6 +2622,7 @@ async function submitVisit() {
       Object.keys(rs.photosByVariant || {}).forEach(variant => {
         cleanResults[key].photosByVariant[variant] = preparePhotos(rs.photosByVariant[variant]);
       });
+      if(rs.evidence)cleanResults[key].evidence=Object.fromEntries(Object.entries(rs.evidence).map(([id,e])=>[id,{reason:e.reason,photos:preparePhotos(e.photos)}]));
     });
 
     const payload = {
@@ -2781,6 +2818,7 @@ function countVisitPhotos(visit) {
     const rs = results[stateKey] || {};
     if (Array.isArray(rs.commonPhotos)) n += rs.commonPhotos.length;
     if (rs.photosByVariant) Object.keys(rs.photosByVariant).forEach(v => { n += (rs.photosByVariant[v] || []).length; });
+    Object.values(rs.evidence||{}).forEach(e=>{n+=(e.photos||[]).length;});
   });
   const extra = (visit.payload && visit.payload.extraPhotos) || [];
   n += extra.length;
@@ -2914,7 +2952,8 @@ function renderVisitPreviewModal() {
   preview.photos.forEach(p => {
     const sk = p.stateKey || '__unknown__';
     if (!photosByState[sk]) photosByState[sk] = { common: [], variants: {} };
-    if (!p.variantKey) photosByState[sk].common.push(p);
+    if(p.evidenceId){const name=(v.payload.divisions||[]).flatMap(d=>d.objects.map(o=>({key:d.key+'.'+o.key,o}))).find(x=>x.key===sk);const label=(name&&name.o.evidenceRules||[]).find(r=>r.id===p.evidenceId);const tag='Фотофиксация: '+(label?label.label:p.evidenceId);(photosByState[sk].variants[tag]||(photosByState[sk].variants[tag]=[])).push(p);}
+    else if (!p.variantKey) photosByState[sk].common.push(p);
     else {
       if (!photosByState[sk].variants[p.variantKey]) photosByState[sk].variants[p.variantKey] = [];
       photosByState[sk].variants[p.variantKey].push(p);
@@ -3799,6 +3838,7 @@ async function onRefNext() {
       const cache=await window.db.getInspectionConstructorCache();
       if(!cache||!cache.bundle)throw new Error('Конструктор не загружен. Обновите справочник при подключении к интернету.');
       c=window.inspectionComposition.create(cache.bundle,f);
+      if(c.evidenceSchema!==1||!window.db||window.db.evidenceSchema!==1||!window.sync||window.sync.evidenceSchema!==1)throw new Error("Обновление приложения не завершено. Обновите приложение и справочник; черновики сохранены.");
     }
     c=await enableUnstartedCompositionMode({...f,composition:c});
     window.inspectionComposition.model(c);
@@ -3942,7 +3982,7 @@ function constructorApartmentFromComposition(f,c){
   return {...f.apartment,...constructorEditedFields(f,c),...f.apartmentLocation,apartmentId:f.apartmentId};
 }
 function constructorResultHasData(rs){
-  return !!(rs&&(rs.noIssues||(rs.selected||[]).length||String(rs.custom||'').trim()||Object.keys(rs.volumes||{}).length||(rs.commonPhotos||[]).length||(rs.photos||[]).length||Object.values(rs.photosByVariant||{}).some(a=>a&&a.length)));
+  return !!(rs&&(rs.noIssues||(rs.selected||[]).length||String(rs.custom||'').trim()||Object.keys(rs.volumes||{}).length||(rs.commonPhotos||[]).length||(rs.photos||[]).length||Object.values(rs.photosByVariant||{}).some(a=>a&&a.length)||Object.values(rs.evidence||{}).some(e=>e.reason||(e.photos||[]).length)));
 }
 function planConstructorCompositionEdit(f,divisions){
   const before=new Map(),after=new Map();
@@ -3959,12 +3999,18 @@ function planConstructorCompositionEdit(f,divisions){
     if(!a||a.div.roomType!==b.div.roomType||a.div.roomIndex!==b.div.roomIndex||a.obj.objectId!==b.obj.objectId||a.obj.objectIndex!==b.obj.objectIndex||a.obj.criterion!==b.obj.criterion){
       throw new Error('Нельзя автоматически перенести заполненный объект «'+b.div.title+'. '+b.obj.label+'»: изменился критерий или идентификатор. Отмените изменение.');
     }
+    if(Object.values(rs.evidence||{}).some(e=>e.reason||(e.photos||[]).length)&&JSON.stringify(a.obj.evidenceRules||[])!==JSON.stringify(b.obj.evidenceRules||[]))throw new Error("Сначала сохраните прежний тип объекта: изменятся категории уже заполненной фотофиксации.");
     const allowed=new Set((b.obj.variants||[]).map(v=>v.variant));
     if([...(rs.selected||[]),...Object.keys(rs.volumes||{}),...Object.keys(rs.photosByVariant||{}).filter(v=>(rs.photosByVariant[v]||[]).length)].some(v=>!allowed.has(v))){
       throw new Error('В изменённом объекте не найдены прежние варианты замечаний: '+b.div.title+'. '+b.obj.label);
     }
   }
-  return reconcileInspection(f,divisions);
+  const plan=reconcileInspection(f,divisions);
+  for(const [key,rs] of Object.entries(plan.results))if(rs.evidence){
+    const allowed=new Set((after.get(key).obj.evidenceRules||[]).map(r=>r.id));
+    rs.evidence=Object.fromEntries(Object.entries(rs.evidence).filter(([id,e])=>allowed.has(id)||e.reason||(e.photos||[]).length));
+  }
+  return plan;
 }
 async function openCompositionEdit(){
   if(state.apartmentTransition||state.isSubmitting||state.compositionEdit||state.screen!=='division'||!state.draftId||!isConstructorInspection(state.form))return;
@@ -4047,6 +4093,7 @@ function validateConstructorBeforeQueue(f) {
         }
       } catch(e) { fail(e.message); }
       if (!rs.noIssues && !count) fail('приложите хотя бы одну фотографию');
+      try{evidenceEntries(o,rs,evidenceLocalKey);}catch(e){fail(e.message);}
     }
   }
   if (Object.keys(f.results||{}).some(k=>!validKeys.has(k))) throw new Error('Есть ответы вне состава. Осмотр не отправлен.');
