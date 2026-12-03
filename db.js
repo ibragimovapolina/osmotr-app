@@ -394,6 +394,7 @@ function inspectionPhotoReferences(payload) {
   for(const [key,rs] of Object.entries((payload&&payload.results)||{})) {
     add(rs.commonPhotos,key);add(rs.photos,key);
     for(const arr of Object.values(rs.photosByVariant||{})) add(arr,key);
+    for(const e of Object.values(rs.evidence||{})) add(e.photos,key);
   }
   add(payload&&payload.extraPhotos,'__extra__');return out;
 }
@@ -771,6 +772,7 @@ async function updateInspectionConstructorCache(references) {
   const res = await apiGet('getInspectionConstructorBundle', {}, 60000);
   if (!res || res.ok !== true) throw new Error('Не получен пакет конструктора');
   validateInspectionConstructorBundle(res.data,references);
+  validateEvidenceRules(res.data.config);
   // Одна транзакция, старый пакет не удаляем перед обновлением.
   const saved = await setMeta(INSPECTION_CONSTRUCTOR_CACHE_KEY, {cachedAt:new Date().toISOString(),bundle:res.data});
   if (!saved) throw new Error('Не удалось сохранить конструктор');
@@ -951,7 +953,7 @@ window.db = {
   getQueueStats,
   uuid,
   getUserName, setUserName,
-  silentUpdateReference, getInspectionConstructorCache,
+  evidenceSchema: 1, silentUpdateReference, getInspectionConstructorCache,
   requestPersistentStorage,
   _openDB: openDB
 };
