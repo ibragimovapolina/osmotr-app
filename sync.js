@@ -311,6 +311,7 @@ async function syncVisit(visit) {
       rs.photosByVariant[v] = convert(rs.photosByVariant[v]);
     });
   });
+  for(const rs of Object.values(payload.results||{})) for(const e of Object.values(rs.evidence||{})) e.photos=convert(e.photos);
   payload.extraPhotos = convert(payload.extraPhotos);
 
   const dynamic = payload.constructorSchema != null || payload.composition != null ||
@@ -320,6 +321,7 @@ async function syncVisit(visit) {
     const check = await postApi('preflightConstructorVisitV1', payload);
     const c = check && check.data;
     if (!check || check.ok !== true || !c || c.ok !== true || c.readOnly !== true || c.constructorSchema !== 1 || c.clientId !== visit.clientId) throw new Error('Сервер не подтвердил готовность конструктора V1');
+    if(payload.composition.evidenceSchema===1&&c.evidenceSchema!==1)throw new Error('Обновите развёртывание GAS: сервер не поддерживает фотофиксацию V1');
   }
   const photos = [...needed.values()];
   const uploaded = new Map();
@@ -370,6 +372,7 @@ async function syncVisit(visit) {
       rs.photosByVariant[v] = resolve(rs.photosByVariant[v]);
     });
   });
+  for(const rs of Object.values(payload.results||{})) for(const e of Object.values(rs.evidence||{})) e.photos=resolve(e.photos);
   payload.extraPhotos = resolve(payload.extraPhotos);
 
   await window.db.updateVisit(visit.clientId, {
@@ -383,6 +386,7 @@ async function syncVisit(visit) {
     throw new Error('Сервер не подтвердил запись именно этого осмотра');
   }
   if (dynamic && (data.constructorSchema !== 1 || data.constructorConfirmed !== true)) throw new Error('Сервер не подтвердил снимок конструктора. Фото сохранены.');
+  if(dynamic&&payload.composition.evidenceSchema===1&&data.evidenceSchema!==1)throw new Error('Сервер не подтвердил фотофиксацию. Фото сохранены.');
   if (!await window.db.updateVisit(visit.clientId, {
     status: 'synced', syncedAt: new Date().toISOString(),
     serverRow: data.row, progress: null, lastError: '', payload: payload
@@ -486,7 +490,7 @@ function releaseWakeLock() {
 }
 
 window.sync = {
-  constructorSchema: 1,
+  evidenceSchema: 1, constructorSchema: 1,
   syncNow,
   startAutoSync,
   stopAutoSync,
